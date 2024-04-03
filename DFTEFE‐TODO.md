@@ -3,3 +3,13 @@
 1. Add LinAlgOpContextContainer.h which contains std::map<MemorySpace, std::variant<LinearAlgOpContextBase>>.
 1. Modify the lapackpp device calls of BlasLapack.h. (Currently implemented via the lapckpp host calls.).
 1. BlasLapack.h assumes using `LapackInt = int64_t` for lapackpp function input parameters requiring pointers e.g. pivot array in LU decomposition (lapack::getri)
+1. Implement MultiPassCholesky with efficient way to calculate minimum eigenValue of overlap matrix.
+
+### Basis
+1. Remove dealii exposure from BasisDataStorage derived classes. This will be done by having an evaluate function in DofHandler like
+`evaluateFEValues(list of parameteric points,`
+`range of cell Ids,`
+`list of evaluate flags,`
+`list/map of MemoryStorage to store the values)`
+In the above, list of evaluate flags can be enums or bools to determine what all quantities to evaluate (values, gradients, Hessian, Jacobian or its inverse etc).
+1. Forking of the getBasisFunctionGrad(cell range in std::pair, std::vector<strides>) and  getBasisFunctionValue(cell range in std::pair, std::vector<strides>) in BasisDataStorage depending on how the basis data is stored,.
