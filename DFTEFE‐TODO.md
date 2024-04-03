@@ -12,4 +12,4 @@
 `list of evaluate flags,`
 `list/map of MemoryStorage to store the values)`
 In the above, list of evaluate flags can be enums or bools to determine what all quantities to evaluate (values, gradients, Hessian, Jacobian or its inverse etc).
-1. Forking of the getBasisFunctionGrad(cell range in std::pair, std::vector<strides>) and  getBasisFunctionValue(cell range in std::pair, std::vector<strides>) in BasisDataStorage depending on how the basis data is stored,.
+1. Forking of the getBasisFunctionGrad(cell range in std::pair, std::vector<strides>) and  getBasisFunctionValue(cell range in std::pair, std::vector<strides>) in BasisDataStorage depending on how the basis data is stored (i.e. for grad data, classical dofs with cellwise inverseJacobian storage and enrichment dofs, direct evaluation of the enrichment function gradients)
