@@ -15,3 +15,9 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Forking of the getBasisFunctionGrad(cell range in std::pair, std::vector<strides>) and  getBasisFunctionValue(cell range in std::pair, std::vector<strides>) in BasisDataStorage depending on how the basis data is stored (i.e. for grad data, classical dofs with cellwise inverseJacobian storage and enrichment dofs, direct evaluation of the enrichment function gradients)
 1. Compute MInv for enrichment ids using overlap of enrichment functions in atoms which are local to the processor. This is a more efficient (without MPI) and approximate MInv.
 1. Compute diagonal of <N_i|N_j> for hanging node constraint case more accurately. i.e. instead of adding the diagonal entries , take the <N_i_parent|N_j_child> entries also. 
+1. Divide the AtomIdsPartition into:
+- Nested bullet
+ AtomIdsPartition(std::vector<std::pair<(std::vector<double>)atomCoords, (std::string)atomSymbols>>, std::unordered_map<(std::string)atomSymbol, (double)cutoffRadius>>) where based on the cutoffRadius one can store the locallyOwned and Ghost atomIds. 
+- Nested bullet
+Then have AtomIdsRenumber(AtomIdsPartition) that does the renumbering of the atom ids with the currently implemented AtomIdsPartitioner.
+1. Implement R-tree algorithm for the EnrichmentIdsPartition and new AtomidsPartition for checking whether a spherically symmetric enrichment dof is inside a bounding box or not.
