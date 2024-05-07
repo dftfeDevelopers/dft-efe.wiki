@@ -19,3 +19,4 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 * AtomIdsPartition(std::vector<std::pair<(std::vector<double>)atomCoords, (std::string)atomSymbols>>, std::unordered_map<(std::string)atomSymbol, (double)cutoffRadius>>) where based on the cutoffRadius one can store the locallyOwned and Ghost atomIds. 
 * Then have AtomIdsRenumber(AtomIdsPartition) that does the renumbering of the atom ids with the currently implemented AtomIdsPartitioner.
 1. Implement R-tree algorithm for the EnrichmentIdsPartition and new AtomidsPartition for checking whether a spherically symmetric enrichment dof is inside a bounding box or not.
+1. Check for non periodic case that enrichment functions do not spill to boundary.
