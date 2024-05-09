@@ -20,3 +20,4 @@ In the above, list of evaluate flags can be enums or bools to determine what all
     * Then have AtomIdsRenumber(AtomIdsPartition) that does the renumbering of the atom ids with the currently implemented AtomIdsPartitioner.
 1. Implement R-tree algorithm for the EnrichmentIdsPartition and new AtomidsPartition for checking whether a spherically symmetric enrichment dof is inside a bounding box or not.
 1. Check for non periodic case that enrichment functions do not spill to boundary.
+1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395) after making changes in linalgopcontext before gpu compilation.
