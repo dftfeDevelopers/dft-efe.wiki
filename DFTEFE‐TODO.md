@@ -4,6 +4,10 @@
 1. Modify the lapackpp device calls of BlasLapack.h. (Currently implemented via the lapckpp host calls.).
 1. BlasLapack.h assumes using `LapackInt = int64_t` for lapackpp function input parameters requiring pointers e.g. pivot array in LU decomposition (lapack::getri)
 1. Implement MultiPassCholesky with efficient way to calculate minimum eigenValue of overlap matrix.
+1. Extend the multivector constructor to generate random multivector using utils::RandNumGen
+
+### Utils
+1. Extend the RandNumGenerator to normal distribution and add memoryspace template. Write CPU kernel for rand num generator.
 
 ### Basis
 1. Remove dealii exposure from BasisDataStorage derived classes. This will be done by having an evaluate function in DofHandler like
@@ -22,3 +26,4 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Check for non periodic case that enrichment functions do not spill to boundary.
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395) after making changes in linalgopcontext before gpu compilation.
 1. Change maxCellTimesBlockVec to maxCellBlock in FEBasisOpertions.t.cpp input
+1. Change CFEBasisOverlap and CFEBasisOverlapInverse class structure like the EFE and OEFE part.
