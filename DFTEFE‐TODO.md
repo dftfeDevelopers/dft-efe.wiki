@@ -27,3 +27,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395) after making changes in linalgopcontext before gpu compilation.
 1. Change maxCellTimesBlockVec to maxCellBlock in FEBasisOpertions.t.cpp input
 1. Change CFEBasisOverlap and CFEBasisOverlapInverse class structure like the EFE and OEFE part.
+
+### Ksdft
+
+1. Add bisection method for getting initial guess of newton raphson solve
