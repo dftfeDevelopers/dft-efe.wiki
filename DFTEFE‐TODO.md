@@ -5,9 +5,10 @@
 1. BlasLapack.h assumes using `LapackInt = int64_t` for lapackpp function input parameters requiring pointers e.g. pivot array in LU decomposition (lapack::getri)
 1. Implement MultiPassCholesky with efficient way to calculate minimum eigenValue of overlap matrix.
 1. Extend the multivector constructor to generate random multivector using utils::RandNumGen
+1. Exception case is wrong (check other exceptions here)? [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/linearAlgebra/BlasLapack.t.cpp#L21)
 
 ### Utils
-1. Extend the RandNumGenerator to normal distribution and add memoryspace template. Write CPU kernel for rand num generator.
+1. Extend the RandNumGenerator to normal distribution and add memoryspace template. Write GPU kernel for rand num generator.
 
 ### Basis
 1. Remove dealii exposure from BasisDataStorage derived classes. This will be done by having an evaluate function in DofHandler like
