@@ -31,3 +31,4 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 ### Ksdft
 
 1. Add bisection method for getting initial guess of newton raphson solve
+1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/b509805b514314692d7772017b4f4509deca64da/src/ksdft/MixingScheme.t.cpp#L206) after making changes in linalgopcontext before gpu compilation.
