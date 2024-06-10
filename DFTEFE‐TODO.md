@@ -30,6 +30,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Change maxCellTimesBlockVec to maxCellBlock in FEBasisOpertions.t.cpp input
 1. Change FeBasisOperations::ComputeFEMatrices to take L1Op1 f L2Op2 and L1 Op L2 cases generally.
 1. Modify EnrichmentIdsPartition if the domain has non-orthogonal domainVectors.
+1. Periodic implementation of basis: EnrichmentIdsPartition will change as enrichment fns can spill and come from other side of domain. (note: proper checks for periodic , non-periodic combined case of the bounding domain)
 
 ### Ksdft
 
