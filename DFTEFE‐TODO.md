@@ -29,6 +29,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395) after making changes in linalgopcontext before gpu compilation.
 1. Change maxCellTimesBlockVec to maxCellBlock in FEBasisOpertions.t.cpp input
 1. Change FeBasisOperations::ComputeFEMatrices to take L1Op1 f L2Op2 and L1 Op L2 cases generally.
+1. Modify EnrichmentIdsPartition if the domain has non-orthogonal domainVectors.
 
 ### Ksdft
 
