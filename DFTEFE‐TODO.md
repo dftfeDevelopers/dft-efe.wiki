@@ -23,7 +23,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Compute diagonal of <N_i|N_j> for hanging node constraint case more accurately. i.e. instead of adding the diagonal entries , take the <N_i_parent|N_j_child> entries also. 
 1. Divide the AtomIdsPartition into:
     * AtomIdsPartition(std::vector<std::pair<(std::vector<double>)atomCoords, (std::string)atomSymbols>>, std::unordered_map<(std::string)atomSymbol, (double)cutoffRadius>>) where based on the cutoffRadius one can store the locallyOwned and Ghost atomIds. 
-    * Then have AtomIdsRenumber(AtomIdsPartition) that does the renumbering of the atom ids with the currently implemented AtomIdsPartitioner.
+    * Then have AtomIdsRenumber(AtomIdsPartition) that does the renumbering of the atom ids with the currently implemented AtomIdsPartitioner. (Reminder: Renumbering of atom is important for numbering of enrichment ids because the MPIPatternP2P takes a contiguous set of locallyOwnedIds.)
 1. Implement R-tree algorithm for the EnrichmentIdsPartition and new AtomidsPartition for checking whether a spherically symmetric enrichment dof is inside a bounding box or not.
 1. Check for non periodic case that enrichment functions do not spill to boundary.
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395) after making changes in linalgopcontext before gpu compilation.
