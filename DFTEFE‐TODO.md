@@ -32,6 +32,10 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Modify EnrichmentIdsPartition if the domain has non-orthogonal domainVectors.
 1. Periodic implementation of basis: EnrichmentIdsPartition will change as enrichment fns can spill and come from other side of domain. (note: proper checks for periodic , non-periodic combined case of the bounding domain)
 
+### Electrostatics
+
+1. Do the construction of the Laplacian and the Jacobi preconditioner only once i.e. implement the reinit. (As rho is input in every scf).
+
 ### Ksdft
 
 1. Add bisection method for getting initial guess of newton raphson solve
