@@ -34,7 +34,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 
 ### Electrostatics
 
-1. Do the construction of the Laplacian and the Jacobi preconditioner only once i.e. implement the reinit. (As rho is input in every scf).
+1. Do the construction of the Laplacian and the Jacobi preconditioner only once i.e. implement the reinit. (As rho is input in every scf). For the PoissonProblem
 
 ### Ksdft
 
