@@ -31,6 +31,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Change FeBasisOperations::ComputeFEMatrices to take L1Op1 f L2Op2 and L1 Op L2 cases generally.
 1. Modify EnrichmentIdsPartition if the domain has non-orthogonal domainVectors.
 1. Periodic implementation of basis: EnrichmentIdsPartition will change as enrichment fns can spill and come from other side of domain. (note: proper checks for periodic , non-periodic combined case of the bounding domain)
+1. In EFEBasisDataStorage and OverlapOperator , remove the if else in clasical and enrichment dof cell loops, and use for loops to vectorize the loops. [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395)
 
 ### Electrostatics
 
