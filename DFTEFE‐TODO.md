@@ -47,3 +47,7 @@ This will also optimize in all functions in in electrostaticfe in ksdft (where s
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/b509805b514314692d7772017b4f4509deca64da/src/ksdft/MixingScheme.t.cpp#L206) after making changes in linalgopcontext before gpu compilation.
 1. KSDFT classes and the individual Hamiltonian should take in quadRuleContainer (not feBasisDataStorage) as inputs. The FEBD should be created within the functional. Have appropriate getter functions for post-processing and force calculations.
 1. Make waveFnInitialGuess and eigenVector as the same memory.
+
+###General Optimizations:
+1. Check for ThrowException and replace with asserts.
+1. Enrichment function evaluations may be optimized by getting values for std::vector of points.
