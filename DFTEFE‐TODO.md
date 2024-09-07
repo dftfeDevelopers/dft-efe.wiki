@@ -48,6 +48,6 @@ This will also optimize in all functions in in electrostaticfe in ksdft (where s
 1. KSDFT classes and the individual Hamiltonian should take in quadRuleContainer (not feBasisDataStorage) as inputs. The FEBD should be created within the functional. Have appropriate getter functions for post-processing and force calculations.
 1. Make waveFnInitialGuess and eigenVector as the same memory.
 
-##General Optimizations:
+###General Optimizations
 1. Check for ThrowException and replace with asserts.
 1. Enrichment function evaluations may be optimized by getting values for std::vector of points.
