@@ -1,3 +1,5 @@
+### Atoms
+1. No need to read, store m values (QNumber[2]) as, in a given l, m is fixed from -l to l with same f_nl(r). This will reduce some flops.
 ### LinearAlgebra
 
 1. Add LinAlgOpContextContainer.h which contains std::map<MemorySpace, std::variant<LinearAlgOpContextBase>>.
@@ -24,6 +26,8 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Divide the AtomIdsPartition into:
     * AtomIdsPartition(std::vector<std::pair<(std::vector<double>)atomCoords, (std::string)atomSymbols>>, std::unordered_map<(std::string)atomSymbol, (double)cutoffRadius>>) where based on the cutoffRadius one can store the locallyOwned and Ghost atomIds. 
     * Then have AtomIdsRenumber(AtomIdsPartition) that does the renumbering of the atom ids with the currently implemented AtomIdsPartitioner. (Reminder: Renumbering of atom is important for numbering of enrichment ids because the MPIPatternP2P takes a contiguous set of locallyOwnedIds.)
+This will also optimize the adaptive quadrature where only some enrichment fns (with enrichment fn cutoff is used) will be evaluated based on atomcoordinates.
+This will also optimize in all functions in in electrostaticfe in ksdft (where smeared charge cutoff is used) and other classes where atomcoordinatesvec are taken as input. 
 1. Implement R-tree algorithm for the EnrichmentIdsPartition and new AtomidsPartition for checking whether a spherically symmetric enrichment dof is inside a bounding box or not.
 1. Check for non periodic case that enrichment functions do not spill to boundary.
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/8a64cdd98171d36ad876551aac14112abdbb5132/src/basis/EFEBasisDataStorageDealii.t.cpp#L395) after making changes in linalgopcontext before gpu compilation.
