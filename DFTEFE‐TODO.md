@@ -46,6 +46,7 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/b509805b514314692d7772017b4f4509deca64da/src/ksdft/MixingScheme.t.cpp#L206) after making changes in linalgopcontext before gpu compilation.
 1. KSDFT classes and the individual Hamiltonian should take in quadRuleContainer (not feBasisDataStorage) as inputs. The FEBD should be created within the functional. Have appropriate getter functions for post-processing and force calculations.
 1. Make waveFnInitialGuess and eigenVector as the same memory.
+1. Currently using KSDFTDefaults::MAX_KINENG_WAVEFN_BATCH_SIZE in defaults because KE evalustion blows up peak memory. Remove it.
 
 ### General Optimizations/Concerns
 1. Check for ThrowException and replace with asserts.
