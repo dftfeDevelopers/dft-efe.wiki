@@ -44,8 +44,12 @@ In the above, list of evaluate flags can be enums or bools to determine what all
 ### Ksdft
 
 1. Add bisection method for getting initial guess of newton raphson solve
-1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/b509805b514314692d7772017b4f4509deca64da/src/ksdft/MixingScheme.t.cpp#L206) after making changes in linalgopcontext before gpu compilation.
+1. Edit [this](https://github.com/dftfeDevelopers/dft-efe/blob/b509805b514314692d7772017b4f4509deca64da/src/ksdft/MixingScheme.t.cpp#L206) after making changes in linalgopcontext before gpu compilation. (Not needed as Density is in host always)
 1. KSDFT classes and the individual Hamiltonian should take in quadRuleContainer (not feBasisDataStorage) as inputs. The FEBD should be created within the functional. Have appropriate getter functions for post-processing and force calculations.
 1. Make waveFnInitialGuess and eigenVector as the same memory.
 1. Currently using KSDFTDefaults::MAX_KINENG_WAVEFN_BATCH_SIZE in defaults because KE evalustion blows up peak memory. Remove it.
 
+Future Path:
+1. RDM
+1. Spin + Periodic
+1. Forces
