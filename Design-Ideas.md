@@ -149,23 +149,13 @@ protected:
   virtual void evalHost(
     size_type      numPoints,
     const double  *t,
-    Q             *q) const
-  {
-    utils::throwException(
-      false,
-      "evalHost() not implemented.");
-  }
+    Q             *q) const;
 
 #ifdef DFTEFE_WITH_DEVICE
   virtual void evalDevice(
     size_type      numPoints,
     const double  *t,
-    Q             *q) const
-  {
-    utils::throwException(
-      false,
-      "evalDevice() not implemented.");
-  }
+    Q             *q) const;
 #endif
 };
 ```
@@ -197,12 +187,6 @@ protected:
 * No class-wide templating
 * Preserves polymorphism
 
-### Limitations
-
-Best restricted to utility-style evaluation functions.
-
-If many data members become memory-space dependent, class templating becomes cleaner.
-
 ---
 
 # 3. Class member functions callable inside device kernels
@@ -233,11 +217,6 @@ Expose a lightweight POD-like device representation.
 ## Header: `SphericalDataNumerical.h`
 
 ```cpp
-namespace dftefe
-{
-namespace atoms
-{
-
 class SphericalDataNumerical : public SphericalData
 {
 public:
@@ -278,19 +257,14 @@ private:
   DeviceView d_deviceView;
 #endif
 };
-
-} // namespace atoms
-} // namespace dftefe
 ```
 
 ---
 
-## Implementation: `SphericalDataNumerical.cpp`
+## DeviceView construction
 
 ```cpp
 #ifdef DFTEFE_WITH_DEVICE
-
-d_deviceView = getDeviceView();
 
 SphericalDataNumerical::DeviceView
 SphericalDataNumerical::getDeviceView() const
@@ -316,9 +290,7 @@ SphericalDataNumerical::getDeviceView() const
 
 ---
 
-## Device kernels: `SphericalDataNumericalDeviceKernels.h`
-
-### DeviceView implementation
+## Device-side implementation
 
 ```cpp
 DFTEFE_DEVICE_FUNC
@@ -327,111 +299,186 @@ SphericalDataNumerical::DeviceView::getValueDevice(
   const double *point,
   const double *origin) const
 {
-  double shifted[3] =
-  {
-    point[0] - origin[0],
-    point[1] - origin[1],
-    point[2] - origin[2]
-  };
-
-  double r, theta, phi;
-
-  deviceCartesianToSpherical(
-    shifted,
-    r,
-    theta,
-    phi,
-    polarAngleTolerance);
-
-  if (r > cutoff + cutoff / smoothness)
-    return 0.0;
-
-  const double radialValue =
-    utils::SplineEvalDevice(radialSpline, r);
-
-  const double cutoffValue =
-    smoothCutoffValueDevice(r, cutoff, smoothness);
-
-  const double plm =
-    devicePlm(l, mEff, cos(theta));
-
-  const double qm =
-    deviceQm(m, phi);
-
-  return radialValue * cutoffValue * constant * plm * qm;
+  ...
 }
 ```
 
-### Delegating class method
+---
+
+## How it is used inside kernels
+
+The key idea is:
+
+* Construct `DeviceView` on host
+* Copy an array of `DeviceView`s to device
+* Pass the device array directly into kernels
+* Invoke device member functions from inside the kernel
+
+---
+
+## Kernel definition
 
 ```cpp
-DFTEFE_DEVICE_FUNC
-double
-SphericalDataNumerical::getValueDevice(
-  const double *point,
-  const double *origin) const
+namespace
 {
-  return d_deviceView.getValueDevice(point, origin);
+  DFTEFE_CREATE_KERNEL(
+    void,
+    evalEnrichmentInCell,
+    {
+      for (size_type iThread = globalThreadId;
+           iThread < numEnrichInCell * numQuadInCell;
+           iThread += nThreadsPerBlock * nThreadBlock)
+      {
+        const size_type enrichId = iThread % numQuadInCell;
+        const size_type quadId   = iThread / numQuadInCell;
+
+        output[iThread] =
+          views[enrichId].getValueDevice(
+            quadPtsInCell + quadId * 3,
+            origin + enrichId * 3);
+      }
+    },
+    const double *quadPtsInCell,
+    const double *origin,
+    const size_type numEnrichInCell,
+    const size_type numQuadInCell,
+    const atoms::SphericalDataNumerical::DeviceView *views,
+    double *output);
 }
 ```
 
-### Important note
+The important line is:
 
-This requires the enclosing `SphericalDataNumerical` object to be device-accessible:
+```cpp
+views[enrichId].getValueDevice(...)
+```
 
-* unified/managed memory, or
-* explicit device copy
-
----
-
-# Design tradeoffs
-
-## Pattern 1: Class templating
-
-**Best when:**
-
-* memory-space-dependent storage exists
-* kernels are internal implementation details
-
-**Pros**
-
-* clean compile-time dispatch
-* zero runtime branching
+This is possible because `views` is a device-accessible array of POD-like `DeviceView` objects.
 
 ---
 
-## Pattern 2: Host API + internal dispatch
+## Host-side kernel launcher
 
-**Best when:**
+```cpp
+void
+EnrichmentDataEvalKernels<utils::MemorySpace::DEVICE>::
+getEnrichmentValuesInCellRange(
+  const double *quadPtsInAllCells,
+  const double *originPtsInAllCells,
+  std::pair<size_type, size_type> cellRange,
+  const std::vector<size_type> numEnrichIdsInAllCells,
+  const std::vector<size_type> numQuadPtsInAllCells,
+  const atoms::SphericalDataNumerical::DeviceView *data,
+  double *output,
+  linearAlgebra::LinAlgOpContext<
+    utils::MemorySpace::DEVICE> &linAlgOpContext)
+{
+  const size_type numStreams =
+    linAlgOpContext.numBlasStreams();
 
-* preserving polymorphic interface matters
-* minimal refactoring desired
+  auto *streams =
+    linAlgOpContext.getBlasStreamsVec();
 
-**Pros**
+  constexpr size_type dim = 3;
 
-* preserves existing API
-* easy incremental migration
+  size_type cumulativeEnrichInCellRange = 0;
+  size_type cumulativeQuadPtsInCellRange = 0;
+  size_type cumulativeQuadxEnrichInCellRange = 0;
+
+  for (int iCell = 0; iCell < cellRange.first; iCell++)
+  {
+    const size_type numEnrichInCell =
+      numEnrichIdsInAllCells[iCell];
+
+    const size_type numQuadInCell =
+      numQuadPtsInAllCells[iCell];
+
+    cumulativeEnrichInCellRange += numEnrichInCell;
+    cumulativeQuadPtsInCellRange += numQuadInCell;
+    cumulativeQuadxEnrichInCellRange +=
+      numEnrichInCell * numQuadInCell;
+  }
+
+  size_type cumulativeCellWithNonZeroNumEnrich = 0;
+
+  for (int iCell = cellRange.first;
+       iCell < cellRange.second;
+       iCell++)
+  {
+    const size_type numEnrichInCell =
+      numEnrichIdsInAllCells[iCell];
+
+    const size_type numQuadInCell =
+      numQuadPtsInAllCells[iCell];
+
+    if (numEnrichInCell > 0)
+    {
+      const size_type sid =
+        cumulativeCellWithNonZeroNumEnrich % numStreams;
+
+      const size_type total =
+        numEnrichInCell * numQuadInCell;
+
+      const size_type blockSize =
+        utils::DEVICE_BLOCK_SIZE;
+
+      const size_type grid =
+        (total + blockSize - 1) / blockSize;
+
+      DFTEFE_LAUNCH_KERNEL(
+        evalEnrichmentInCell,
+        grid,
+        blockSize,
+        streams[sid],
+        quadPtsInAllCells +
+          cumulativeQuadPtsInCellRange * dim,
+        originPtsInAllCells +
+          cumulativeEnrichInCellRange * dim,
+        numEnrichInCell,
+        numQuadInCell,
+        data + cumulativeEnrichInCellRange,
+        output +
+          cumulativeQuadxEnrichInCellRange);
+
+      cumulativeCellWithNonZeroNumEnrich++;
+    }
+
+    cumulativeQuadPtsInCellRange += numQuadInCell;
+    cumulativeEnrichInCellRange += numEnrichInCell;
+    cumulativeQuadxEnrichInCellRange +=
+      numEnrichInCell * numQuadInCell;
+  }
+
+  for (int s = 0; s < numStreams; ++s)
+    utils::deviceStreamSynchronize(streams[s]);
+}
+```
 
 ---
 
-## Pattern 3: DeviceView
+## Why this works
 
-**Best when:**
+The kernel receives:
 
-* methods must be callable directly inside kernels
+```cpp
+const atoms::SphericalDataNumerical::DeviceView *views
+```
 
-**Pros**
+Each thread can safely call:
 
-* avoids copying full polymorphic host objects
-* explicit device-safe representation
+```cpp
+views[i].getValueDevice(...)
+```
 
-**Cons**
+because:
 
-* duplicates state
-* loses polymorphism
-* requires synchronization between host object and device view
+* `DeviceView` contains only device-safe data
+* no host pointers are dereferenced
+* no virtual dispatch is required
+* all state is explicitly copied to device memory
 
----
+
+
 
 # DFTEFE decision tree
 
