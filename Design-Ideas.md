@@ -353,7 +353,7 @@ The important line is:
 views[enrichId].getValueDevice(...)
 ```
 
-This is possible because `views` is a device-accessible array of POD-like `DeviceView` objects.
+This is possible because `views` is a device-accessible array of `DeviceView` objects which have to be created,
 
 ---
 
