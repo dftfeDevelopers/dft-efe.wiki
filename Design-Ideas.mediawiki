@@ -4,7 +4,7 @@
 
 Example : 
 `void`
-       `DensityCalculator<memorySpace> :: computeRho(`
+       `DensityCalculator<memorySpace>:: computeRho(`
          `const std::vector<RealType> &occupation,`
          `const linearAlgebra::MultiVector<ValueTypeBasisCoeff, memorySpace>`
            `&                                                           waveFunc,`
