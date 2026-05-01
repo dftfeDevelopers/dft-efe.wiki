@@ -474,21 +474,7 @@ because:
 
 * `DeviceView` contains only device-safe data
 * no host pointers are dereferenced
-* no virtual dispatch is required
 * all state is explicitly copied to device memory
 
 
 
-
-# DFTEFE decision tree
-
-```text
-Need memory-space-dependent storage?
-    -> Pattern 1
-
-Need polymorphic host interface only?
-    -> Pattern 2
-
-Need callable methods inside kernels?
-    -> Pattern 3 (DeviceView)
-```
