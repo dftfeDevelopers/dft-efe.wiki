@@ -208,9 +208,9 @@ This is problematic because:
 * Host object pointers must be transferred to device
 * Polymorphism does not map cleanly
 
-## Recommended solution: `DeviceView`
+## Recommended solution: `DeviceView` by chatgpt
 
-Expose a lightweight POD-like device representation.
+Expose a device representation.
 
 ---
 
