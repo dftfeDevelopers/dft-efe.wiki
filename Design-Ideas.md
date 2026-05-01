@@ -1,6 +1,6 @@
 # There are three different ways which ifdef DFTEFE_WITH_DEVICE can come for CPU-GPU code:
 
-Class store Device data members and uses them to call device kernels internally - Templating the class solves the issue.
+## Class store Device data members and uses them to call device kernels internally - Templating the class solves the issue.
 
 Example : 
 void
@@ -55,7 +55,7 @@ void
  #endif
 
 
-#  Base Class Host member functions compute in Device internally or host internally in derived class based on host member function template in the base class.
+## Base Class Host member functions compute in Device internally or host internally in derived class based on host member function template in the base class.
 
  Example: ScalarSpatialFunctionObj.eval<memorySpace>(const size_type numPoints, const double *t, Q *q)
 
@@ -120,4 +120,4 @@ void
   Also templating the class solves the issue. But that will require more changes. So this is an alternative path. 
 
 
-# Class has Device member functions  which can be used inside device kernels - requires ifdef in current DFTEFE design ( also not very easy for base -derived type class member functions. Also hostClassObj->memberFunction  doesn’t work. One needs to transfer the hostClassObjPtr   to deviceClassObjPtr first.
+## Class has Device member functions  which can be used inside device kernels - requires ifdef in current DFTEFE design ( also not very easy for base -derived type class member functions. Also hostClassObj->memberFunction  doesn’t work. One needs to transfer the hostClassObjPtr   to deviceClassObjPtr first.
