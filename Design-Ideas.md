@@ -476,7 +476,7 @@ because:
 * no host pointers are dereferenced
 * all state is explicitly copied to device memory
 
-### Policy Design Ideas
+# **** Policy Design Ideas
 
 # Step-1: Create a View for Storage
 
