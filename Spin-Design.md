@@ -449,39 +449,53 @@ GEMM across all cells is not possible. Following the existing `variableStridedBa
 pattern, one stream is launched per cell (all concurrent). Within each cell `d_k` is
 fixed, so a strided-batched GEMM with `batchCount = S` handles the spin blocks.
 
-**Non-collinear path (`isBlockDiagonal = false`) — one GEMM per cell per stream:**
+Both paths use the existing `gemmStridedVarBatched` infrastructure — variable strides
+handle the variable `d_k` per cell.
+
+Two gather formats are needed (both are new spin-aware kernels in
+`FECellWiseDataOperations`):
+
 ```
-// Cell k launched in stream k:
-gemm(
-  m = N,  n = S*d_k,  k = S*d_k,
-  A = X_cell_k_ptr,  lda = S*d_k,   // N × (S*d_k) row-major
-  B = H_cell_k_ptr,  ldb = S*d_k,   // (S*d_k) × (S*d_k) row-major
-  C = Y_cell_k_ptr,  ldc = S*d_k
-)
-FLOPs per cell k: 2 × N × (S·d_k)²  =  4·N·d_k²  (S=2)
+Spin-aware gather  → xCellValues_spin  (S*N × S*d_k per cell)
+                     xCellValues_spin[s*N+n, s'*d_k+j] = X[DOF_j, s', n]
+                     Used for the H_cell GEMM (non-collinear)
+
+Spatial flat gather → xCellValues_flat  (S*N × d_k per cell)
+                     xCellValues_flat[s*N+n, j] = X[DOF_j, s, n]
+                     Used for the H_cell GEMM (collinear, lda offset trick)
+                     and for applyCconjtransOnX in computeAxCellWiseOptimized
 ```
 
-**Collinear path (`isBlockDiagonal = true`) — strided-batched GEMM with `batchCount=S` per cell per stream:**
+**Non-collinear path (`isBlockDiagonal = false`) — ONE `gemmStridedVarBatched` over cells:**
+
+Gather produces `S*N × S*d_k`. Each cell has a `(S*d_k)×(S*d_k)` H and a
+`S*N×(S*d_k)` X — single batched GEMM, no accumulation trick needed:
+
 ```
-// Cell k launched in stream k:
-gemmStridedBatched(
-  m = N,  n = d_k,  k = d_k,
-  A = X_cell_k_ptr,
-    lda     = S*d_k,
-    strideA = d_k,              // X_{s=0} → X_{s=1}: one spin-block column offset
-  B = H_cell_k_ptr,
-    ldb     = S*d_k,
-    strideB = d_k*(S*d_k + 1),  // diagonal block stride in (S*d_k)×(S*d_k) H matrix
-  C = Y_cell_k_ptr,
-    ldc     = S*d_k,
-    strideC = d_k,
-  batchCount = S                // S=2 spin blocks per cell
-)
-FLOPs per cell k: 2 × S × N × d_k²  =  2·N·d_k²  (S=2) — half of non-collinear, no wasted FLOPs
+gemmStridedVarBatched(batchCount = numCells,
+  m[k] = S*N,  n[k] = S*d_k,  k[k] = S*d_k,
+  A[k] = xCellValues_spin_cellk,   lda[k] = S*N,    strideA[k] = S*N * S*d_max
+  B[k] = H_cell_k,                 ldb[k] = S*d_k,  strideB[k] = (S*d_k)²
+  C[k] = yCellValues_spin_cellk,   ldc[k] = S*N,    strideC[k] = S*N * S*d_max
+  alpha=1, beta=0)
 ```
 
-All strides (`strideA`, `strideB`, `strideC`) and `lda=ldb=ldc=S*d_k` are derived
-from `numSpaces` and `d_k` already in scope — no extra variables needed.
+FLOPs per cell k: 2 × S*N × (S*d_k)² = 8·N·d_k² (S=2)
+
+**Collinear path (`isBlockDiagonal = true`) — ONE `gemmStridedVarBatched` over S×cells:**
+
+Spatial flat gather `S*N × d_k`. Spin blocks folded into batch with lda=S*N offset:
+
+```
+gemmStridedVarBatched(batchCount = S * numCells,  // batch index b = s*numCells + k
+  m[b] = N,    n[b] = d_k,  k[b] = d_k,
+  A[b] = xCellValues_flat_cellk + s*N,        lda[b] = S*N,
+  B[b] = H_cell_k + s*d_k*(S*d_k+1),          ldb[b] = S*d_k,
+  C[b] = yCellValues_flat_cellk + s*N,         ldc[b] = S*N,
+  alpha=1, beta=0)
+```
+
+FLOPs per cell k: 2 × S × N × d_k² = 2·N·d_k² (S=2) — no wasted FLOPs
 
 `KohnShamOperatorContextFE::apply` sets `isBlockDiagonal = (spinMode == Collinear)`.
 
@@ -528,23 +542,15 @@ access, no copy required.
 
    [second cell loop]
 
-5. H_cell GEMM directly on xCellValues_flat — S GEMMs with lda=S*N, no permutation:
+5. H_cell GEMM — same two paths as in computeAxCellWise (§5):
 
-   Non-collinear: S accumulating GEMMs
-     for s'' = 0..S-1:
-       gemm('N','T', N, S*d_k, d_k, 1.0,
-            xCellValues_flat + s''*N,  lda=S*N,   // spin-s'' rows, strided
-            H_cell + s''*d_k,          ldb=S*d_k, // row-block s'' of H
-            beta=(s''==0 ? 0.0 : 1.0),
-            yCellValues_flat,          ldc=N)      // N × S*d_k result
+   Non-collinear: spin-aware gather (additional kernel, separate from step 1)
+     → xCellValues_spin (S*N × S*d_k), then ONE gemmStridedVarBatched over numCells
+     m=S*N, n=S*d_k, k=S*d_k per cell; alpha=1, beta=0
 
-   Collinear: S independent GEMMs on diagonal blocks
-     for s = 0..S-1:
-       gemm('N','T', N, d_k, d_k, 1.0,
-            xCellValues_flat + s*N,         lda=S*N,   // spin-s rows
-            H_cell + s*d_k*(S*d_k+1),       ldb=S*d_k, // diagonal block (s,s)
-            0.0,
-            yCellValues_flat + s*N,          ldc=S*N)   // output to spin-s rows
+   Collinear: reuse xCellValues_flat from step 1 (lda=S*N offset per spin block)
+     ONE gemmStridedVarBatched over S×numCells; m=N, n=d_k, k=d_k; beta=0
+     No extra gather needed
 
 6. applyCOnVCconjtransX(cellRange, yCellValues_flat)
        → adds C*V*d_CX to yCellValues_flat       [no change: numVecs=S*N]
@@ -961,7 +967,8 @@ No spin logic, no explicit ELPA calls, no `MultiVectorOps` calls in `KohnShamEig
 | H buffer shape | `numCells × dofs²` | `numCells × (S·dofs)²` (off-diag zero) | `numCells × (S·dofs)²` (full) |
 | `computeCellWiseMatrices` calls | 1 | S | S² |
 | Cell gather layout | `N × dofs` | `N × (S·dofs)` | `N × (S·dofs)` |
-| Cell GEMM | 1 GEMM | S GEMMs via ptr arithmetic to diag blocks | 1 GEMM over full H_cell |
+| Cell gather format | `N × d_k` (existing) | `S*N × d_k` spatial flat | `S*N × S*d_k` spin-aware |
+| Cell GEMM | 1 `gemmStridedVarBatched` (numCells) | 1 `gemmStridedVarBatched` (S×numCells, diag blocks, lda=S*N offset) | 1 `gemmStridedVarBatched` (numCells, full S*d_k×S*d_k H) |
 | FLOPs per cell (S=2) | `N·dofs²` | `2·N·dofs²` | `4·N·dofs²` |
 | `isBlockDiagonal` flag | — | `true` | `false` |
 | `interpolate` | unchanged | unchanged (m=Nflattened) | unchanged (m=Nflattened) |
