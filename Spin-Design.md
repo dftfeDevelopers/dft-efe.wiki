@@ -509,6 +509,11 @@ xCellValues_spin[s*d_k+j, n] = xCellValues_flat[j, s*N+n]
 
 ### Full flow in `computeAxCellWiseOptimized` for spin
 
+No permutation kernel is needed. `xCellValues_flat` (`S*N × d_k` col-major) already
+contains all spin channels' data with lda=`S*N`. The H_cell GEMM accesses spin-s''
+rows via pointer offset `+ s''*N` and lda=`S*N` — a valid strided BLAS submatrix
+access, no copy required.
+
 ```
 1. copyFieldToCellWiseData(x, numVecs=S*N)
        → xCellValues_flat  (S*N × d_k)          [one global gather; no change to kernel]
@@ -523,17 +528,28 @@ xCellValues_spin[s*d_k+j, n] = xCellValues_flat[j, s*N+n]
 
    [second cell loop]
 
-5. permute(xCellValues_flat → xCellValues_spin)  [cheap cell-local kernel, no global read]
+5. H_cell GEMM directly on xCellValues_flat — S GEMMs with lda=S*N, no permutation:
 
-6. spin-aware H_cell GEMM on xCellValues_spin → yCellValues_spin  (N × S*d_k)
-       [collinear: gemmStridedBatched batchCount=S; non-collinear: single gemm]
+   Non-collinear: S accumulating GEMMs
+     for s'' = 0..S-1:
+       gemm('N','T', N, S*d_k, d_k, 1.0,
+            xCellValues_flat + s''*N,  lda=S*N,   // spin-s'' rows, strided
+            H_cell + s''*d_k,          ldb=S*d_k, // row-block s'' of H
+            beta=(s''==0 ? 0.0 : 1.0),
+            yCellValues_flat,          ldc=N)      // N × S*d_k result
 
-7. permute(yCellValues_spin → yCellValues_flat)  [cheap cell-local kernel]
+   Collinear: S independent GEMMs on diagonal blocks
+     for s = 0..S-1:
+       gemm('N','T', N, d_k, d_k, 1.0,
+            xCellValues_flat + s*N,         lda=S*N,   // spin-s rows
+            H_cell + s*d_k*(S*d_k+1),       ldb=S*d_k, // diagonal block (s,s)
+            0.0,
+            yCellValues_flat + s*N,          ldc=S*N)   // output to spin-s rows
 
-8. applyCOnVCconjtransX(cellRange, yCellValues_flat)
+6. applyCOnVCconjtransX(cellRange, yCellValues_flat)
        → adds C*V*d_CX to yCellValues_flat       [no change: numVecs=S*N]
 
-9. addCellWiseDataToFieldData(yCellValues_flat, numVecs=S*N, Y)
+7. addCellWiseDataToFieldData(yCellValues_flat, numVecs=S*N, Y)
        [no change to kernel]
 ```
 
@@ -556,18 +572,12 @@ Only change in `computeAxCellWiseOptimized`: call `reinitCX(S*N)` instead of
 ### Scratch buffer sizing
 
 ```cpp
-// One gather format, reused for both non-local and (after permute) local:
-xCellValues_flat:  cellBlockSize × S*N × d_max    // same type as current xCellValues
-xCellValues_spin:  cellBlockSize × N × S*d_max    // = same total size (S*N*d_max == N*S*d_max)
-yCellValues_spin:  cellBlockSize × N × S*d_max    // same total size as current yCellValues*S
-yCellValues_flat:  cellBlockSize × S*N × d_max
+xCellValues_flat:  cellBlockSize × S*N × d_max    // same as current xCellValues with numVecs=S*N
+yCellValues_flat:  cellBlockSize × S*N × d_max    // same as current yCellValues with numVecs=S*N
 ```
 
-`xCellValues_flat` and `xCellValues_spin` have the same number of elements
-(`cellBlockSize × S*N*d_max`) — they can alias the same allocation if the permutation
-is done in-place, or use two separate buffers of equal size.
-
-`yCellValues_flat` and `yCellValues_spin` also have the same element count and can alias.
+No additional buffers. The two existing scratch buffers are sufficient — the H_cell
+GEMM writes its result directly into `yCellValues_flat` via strided submatrix access.
 
 ### SOC extension (future)
 
