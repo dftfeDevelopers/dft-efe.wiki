@@ -71,43 +71,40 @@ instead of:
 
 # 3. Introduce a Generated `config.h`
 
-Create:
+Having a:
 
 ```text
-include/dftfe/config.h.in
+<parent-dir>/include/<project-name>/config.h.in
 ```
 
-and let CMake generate:
+file which provides the rules for all the preprocessor flags (e.g. `DFTEFE_WITH_DEVICE`).
+
+During build, CMake will create:
 
 ```text
-include/dftfe/config.h
+<parent-dir>/include/<project-name>/config.h
 ```
 
-during configure/build time.
+which will have all the preprocessor flags defined as per the build flags you provide.
 
-This header should contain all compile-time feature flags:
-
-- `DFTFE_WITH_DEVICE`
-- `DFTFE_WITH_COMPLEX`
-- `DFTFE_WITH_MPI`
-- etc.
-
-Every public header that depends on compile-time flags should include:
+Every file that uses any preprocessor flag should first do:
 
 ```cpp
-#include <dftfe/config.h>
+#include <project-name/config.h>
 ```
 
-before using any preprocessor flags.
+before using them.
 
----
+This is done so that the preprocessor flags can be visible to any consumer code if needed.
 
-## Why This is Necessary
+And any new preprocessor flag should be added as a rule inside the `config.h.in`.
 
-### Current Scenario (Incorrect)
+Example:
+
+## CURRENT SCENARIO — INCORRECT
 
 ```cpp
-// foo.h
+// In dftfe/foo.h
 
 #ifdef DFTFE_WITH_COMPLEX
 using number = std::complex<double>;
@@ -116,50 +113,50 @@ using number = double;
 #endif
 ```
 
-### Problem
+## Why incorrect?
 
-Suppose DFT-EFE was compiled with:
+Let's say you intend to use:
+
+```cpp
+number = std::complex<double>
+```
+
+and compiled DFT-EFE with:
 
 ```bash
--DDFTFE_WITH_COMPLEX=ON
+DFTFE_WITH_COMPLEX=ON
 ```
 
-Internally, DFT-EFE correctly uses:
+Now you want to compile the consumer code.
 
-```cpp
-std::complex<double>
-```
+When compiling the consumer code, the compiler will copy-paste `dftfe/foo.h` into `consumer.h` (that is what `#include` does).
 
-But now an external consumer includes:
-
-```cpp
-#include <dftfe/foo.h>
-```
-
-The compiler preprocesses `foo.h` inside the consumer compilation unit.
-
-If the consumer compiler does **not** see:
+And then the compiler will see that:
 
 ```cpp
 DFTFE_WITH_COMPLEX
 ```
 
-then it silently becomes:
+is not defined.
+
+So it will use:
 
 ```cpp
 using number = double;
 ```
 
-which is incorrect and dangerous.
+So you do not get the expected outcome.
 
 ---
 
-## Correct Approach
+## CORRECT USE CASE
 
 ```cpp
-// foo.h
+// In dftfe/foo.h
 
-#include <dftfe/config.h>
+#include <dftfe/config.h> // <--- contains the preprocessor flags.
+                          //      The config.h is to be created by CMake
+                          //      using the config.h.in rules
 
 #ifdef DFTFE_WITH_COMPLEX
 using number = std::complex<double>;
@@ -168,103 +165,97 @@ using number = double;
 #endif
 ```
 
-Now every consumer automatically sees the same compile configuration as the DFT-EFE build.
+```cpp
+// In consumer.h
+
+#include <dftfe/foo.h> // <--- It now also includes dftfe/config.h
+                       //      and hence the preprocessors are visible to it
+
+void compute(number *x);
+```
 
 ---
 
-# 4. Centralize Feature Flag Logic in CMake
+# 4. Centralize Config Creation Logic in CMake
 
-Instead of using:
-
-```cmake
-add_definitions(...)
-```
-
-move all feature configuration logic into something like:
+The best way to achieve this compile-time creation of `config.h` is to put the logic inside a:
 
 ```text
 cmake/dftfeCreateConfig.cmake
 ```
 
-Example:
+file which is then called inside your `CMakeLists.txt`.
+
+Anytime you want to define a preprocessor flag, do not use:
 
 ```cmake
-option(USE_GPU "Enable GPU support" ON)
+add_definitions()
+```
 
-if(USE_GPU)
-    set(DFTFE_WITH_DEVICE ON)
+inside the `CMakeLists.txt` anymore.
+
+Use something like:
+
+```cmake
+if (USE_GPU) # <-- compile-time flag set using cmake -DUSE_GPU=ON
+   set(DFTFE_WITH_DEVICE) # <--- reads it and writes it in config.h
 endif()
-
-configure_file(
-    include/dftfe/config.h.in
-    include/dftfe/config.h
-)
-```
-
-Then in `config.h.in`:
-
-```cpp
-#cmakedefine DFTFE_WITH_DEVICE
-#cmakedefine DFTFE_WITH_COMPLEX
-```
-
-This is much cleaner and scales better.
-
----
-
-# 5. Use Proper Build + Install Stages
-
-The workflow should become:
-
-## Build
-
-```bash
-make -j<N>
-```
-
-## Install
-
-```bash
-make install --prefix=/path/to/install
 ```
 
 ---
 
-# 6. Desired Install Layout
+# 5. Use Two-Step Build + Install Process
 
-Example install tree:
+Use a two-step process for installation:
+
+## Build stage
+
+```bash
+make -j<np>
+```
+
+## Install stage
+
+```bash
+make install --prefix=/path/to/install/directory
+```
+
+The install directory will have the following structure:
 
 ```text
 /opt/dftefe/
 ├── bin/
-│   └── dftefe
+│   └── dftefe                          ← standalone DFT-EFE executable
 │
 ├── lib/
-│   ├── libdftefe.so
+│   ├── libdftefe.so                   ← shared library
 │   └── cmake/dftefe/
-│       ├── dftfeConfig.cmake
-│       ├── dftfeConfigVersion.cmake
-│       ├── dftfeTargets.cmake
-│       └── FindELPA.cmake
+│       ├── dftefeConfig.cmake         ← find_package() entry point
+│       ├── dftefeConfigVersion.cmake  ← version compatibility checking
+│       ├── dftefeTargets.cmake        ← exported target definitions
+│       └── FindELPA.cmake             ← Created if DFT-EFE has public linkage
+│                                         to ELPA (similarly for other publicly
+│                                         linked ones like deal.II)
 │
 ├── include/
-│   └── dftfe/
-│       ├── config.h
+│   └── dftefe/
+│       ├── config.h                   ← generated feature-flag header
 │       ├── utils/
 │       │   ├── MemoryStorage.h
 │       │   └── MemoryStorage.t.cpp
 │       ├── basis/
-│       ├── linearAlgebra/
-│       └── ...
+│       ├── ...
+│       └── linalg/
 │
 └── share/
-    └── dftfe/
-        └── data/
+    └── dftefe/
+        ├── data/                      ← runtime data
+                                        (enrichment functions, etc.)
 ```
 
 ---
 
-# 7. Export Proper CMake Targets
+# 6. Export Proper CMake Targets
 
 Consumer code should be able to do:
 
@@ -286,7 +277,7 @@ and automatically inherit:
 
 ---
 
-# 8. Current Public Linkage Problem
+# 7. Current Public Linkage Problem
 
 Right now we are forced to use PUBLIC linkage for libraries like:
 
@@ -324,7 +315,7 @@ target_link_libraries(dftfe PUBLIC deal.II)
 
 ---
 
-# 9. Long-Term Cleanup: Reduce Public Dependency Exposure
+# 8. Long-Term Cleanup: Reduce Public Dependency Exposure
 
 A cleaner design is to hide implementation dependencies from public headers.
 
@@ -364,7 +355,7 @@ Benefits:
 
 ---
 
-# 10. Priority Order
+# 9. Priority Order
 
 ## Higher Priority
 
