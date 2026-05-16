@@ -1315,6 +1315,8 @@ P2C , C2P - Use Multivector.sparsity
 BlockedOperator :: 
 
 numSpacesDirectProduct (fastest), M (second fastest), numSpacesDirectSum (slowest) (different read head) std::vector<Memorystorage> for Veff
+
+
 I think mathematically, we do not have a direct sum space in the collinear case. It's still a product space, but with trivial zeros for one of the two spaces in the products. So, our class should actually be called MultiVectorProductSpace. In fact, we need not have the same dimension for each of the spaces in the product space. For instance, we can have v \in R^M1 x R^M2 x R^M3 x ..... For our case, we have just product of two spaces as well as M1=M2. We should keep MultiVectorProductSpace as generic (allow for M1 != M2 != M3 ...). It will require more bookkeeping, so for now we can keep MultiVectorProductSpace as a pure virtual or have it throw  NotImplemented. We can just implement something called MultiVectorProductSpaceTiled which derives from MultiVectorProductSpace and will have M1 = M2 = M3 = .... (and hence will take in just one MPIPatternP2P).
 
 Also, I realized that the sparsity of MultiVectorProductSpaceTiled in the case of collinear is not a property of the product space but of the form of the operator acting on it (the block diagonal form of the Hamiltonian). In that sense, we are making the mistake of putting an operator's property inside a vector
