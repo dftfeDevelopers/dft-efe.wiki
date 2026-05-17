@@ -36,10 +36,9 @@ Non-collinear  (MultiVectorProductSpace):
   Output (C row-major): S*Σd_k × N  →  per cell: S*d_k × N
   BLAS:  N × S*d_k
 
-Unpolarized  (MultiVector):
-  numComponents = N,  cellLocalIds = spatial node indices (Σd_k entries)
-  Output (C row-major): Σd_k × N   →  per cell: d_k × N
-  BLAS:  N × d_k
+Unpolarized  (MultiVectorProductSpace, S=1):
+  Same ProductSpace overload as non-collinear; S=1 degenerates:
+  virtualId=spatialId*1+0=spatialId, BLAS N × d_k — identical to old plain-MultiVector path
 ```
 
 ---
@@ -186,24 +185,26 @@ Enable two storage patterns with **minimal forking**.
 - `ChebyshevFilteredEigenSolver` / `ChebyshevFilter` — internal batching logic untouched;
   correctness for spin is ensured by `KohnShamEigenSolver` passing `eigenVectorBatchSize=S*N`
 - `FEBasisOperations::interpolate`
-- `FEBasisOperations::computeCellWiseMatrices` — stays scalar-f, called multiple times by caller
+- `FEBasisOperations::computeCellWiseMatrices` — unchanged; `QuadratureValuesContainer` already
+  carries `numComponents` (K), so passing a K-component V_xc QVC naturally produces K `dofs×dofs`
+  matrices in one call (basis values computed once). No new overload needed.
 
 **Modified (minimal changes only, existing logic untouched):**
 - `LanczosExtremeEigenSolver` — `d_initialGuess` and constructor/`reinit` parameter changed
   from `Vector` to `MultiVector`; existing `Vector` callers unaffected (implicit upcast)
-- `RayleighRitzEigenSolver` — existing `solve(MultiVector&)` extended with `dynamic_cast`
-  dispatch internally; no new public overloads
-- `KohnShamOperatorContextFE` — stores `d_spinMode`; owns H cell buffers; assembles via
-  repeated scalar `computeCellWiseMatrices` calls; `apply` dispatches via `d_spinMode` switch
-- `FECellWiseDataOperations` — typed overloads of `copyFieldToCellWiseData` /
-  `addCellWiseDataToFieldData` as clean public API; separate named `computeAxCellWise*`
-  functions called by ksdft based on `d_spinMode`
+- `RayleighRitzEigenSolver` — existing `solve(MultiVector&)` extended with one `dynamic_cast`
+  branch (Blocked) + unconditional ProductSpace cast; no new public overloads
+- `KohnShamOperatorContextFE` — stores `d_spinMode`; owns H cell buffers; `reinit` zero-fills
+  then axpy-accumulates fully-assembled buffers from each component's `getLocal()`; `apply`
+  dispatches via single private `computeAxCellWise` with if/else on `d_spinMode`
+- `FECellWiseDataOperations` — two typed overloads of `copyFieldToCellWiseData` /
+  `addCellWiseDataToFieldData` as clean public API; gather/scatter primitives only
+- `KohnShamEigenSolver` — constructs typed product-space multivector; sets `eigenVectorBatchSize=S*N`
 - `KohnShamDFT`, `DensityCalculator`, `ExchangeCorrelationFE`
 
 **Dispatch design — three clear rules:**
 1. **`ksdft/`** — `d_spinMode` is the sole dispatch mechanism in `apply`. No `dynamic_cast`,
-   no `isBlockDiagonal` flag. `KohnShamOperatorContextFE` calls named functions directly
-   based on `d_spinMode`.
+   no `isBlockDiagonal` flag. Single private `computeAxCellWise` with one if/else on `d_spinMode`.
 2. **`linearAlgebra/`** — `dynamic_cast` on `eigenVectors` in `RayleighRitzEigenSolver::solve`.
    Works because `eigenVectors` is the original typed object passed by reference all the way
    down from `KohnShamEigenSolver`. `ChebyshevFilteredEigenSolver` is completely unchanged —
@@ -351,14 +352,13 @@ numCells × (S·dofs)²
 Layout within one cell: `(S·dofs) × (S·dofs)` row-major, block-indexed as
 `H_cell[s_in * dofs : (s_in+1)*dofs,  s_out * dofs : (s_out+1)*dofs]`.
 
-**Cell gather → `N × (S·dofs)` (same for both classes):**
+**Cell gather — format differs by spin mode (see §5 and §0.1):**
 ```
-// X_cell[n, s*dofs + local_dof] = X_flat[global_dof * S*N + s*N + n]
-// Gather: outer = n (0..N-1), middle = s (0..S-1), inner = local_dof (0..dofs-1)
-// Output: N × (S·dofs) row-major buffer
+Collinear  (Blocked overload):  S*N × d_k   spatial-flat; spin-s block via ptr+s*N, lda=S*N
+Unpolarized/NonCollinear (ProductSpace overload):  N × S*d_k  spin-aware; virtualId=spatialId*S+s
 ```
 
-**Cell scatter-back:** mirrors gather with `N × (S·dofs)` layout.
+**Cell scatter-back:** mirrors gather, same typed overload.
 
 **H assembly in `KohnShamOperatorContextFE::reinit`:**
 
@@ -377,64 +377,40 @@ stores `d_spinMode` for the if/else dispatch in `computeAxCellWise` (collinear v
 
 **What each component does internally in `getLocal()`:**
 
-| Component | Spin structure | `computeCellWiseMatrices` (K) | Post-processing in `getLocal()` | Basis gather |
+| Component | Spin structure | `computeCellWiseMatrices` (one call, K outputs) | Post-processing in `getLocal()` | Note |
 |---|---|---|---|---|
-| `KineticFE`, `ElectrostaticLocalFE` | `d_potential` has no spin index — same for all s | K=1 → `numCells × dofs²` | Strided copy of `dofs×dofs` into each of the S diagonal blocks of `(S·dofs)²`; off-diagonal zero | 1 |
-| `ExchangeCorrelationFE` (Collinear) | `d_potential` has S components per quad point | K=2 → `numCells × (S·dofs)²` fully assembled | None — output is already in final form | 1 |
-| `ExchangeCorrelationFE` (NonCollinear) | `d_potential` has S² components per quad point | K=4 → `numCells × (S·dofs)²` fully assembled | None — output is already in final form | 1 |
-| Any component (Unpolarized, S=1) | Degenerates: S=1 so `(S·dofs)²=dofs²` | K=1 → `numCells × dofs²` | None — diagonal copy is a no-op for S=1 | 1 |
+| `KineticFE`, `ElectrostaticLocalFE` | No spin index — same potential for all s | K=1 → 1 `dofs×dofs` matrix (same for all s) | Copy that **same** matrix into each of the S diagonal blocks of `(S·dofs)²`; off-diagonal zero | 1 result → S copies |
+| `ExchangeCorrelationFE` (Collinear) | K=2 V_xc components (V_xc^↑ ≠ V_xc^↓) | K=2 → 2 **different** `dofs×dofs` matrices | 2 strided block-copies into diagonal blocks (0,0) and (1,1) of `(S·dofs)²`; off-diagonal zero | 2 distinct results |
+| `ExchangeCorrelationFE` (NonCollinear) | K=4 V_xc components (V_xc^↑↑, V_xc^↑↓, V_xc^↓↑, V_xc^↓↓ all different) | K=4 → 4 **different** `dofs×dofs` matrices | 4 strided block-copies into all four blocks at `(s_in·dofs, s_out·dofs)` offsets | 4 distinct results |
+| Any component (Unpolarized, S=1) | S=1, `(S·dofs)²=dofs²` | K=1 → 1 `dofs×dofs` matrix | No block-copy needed — buffer IS the H cell matrix | degenerate |
 
-### Unified `computeCellWiseMatrices` overload
+### `computeCellWiseMatrices` — unchanged; K encoded in QVC numComponents
 
-`getBasisValuesInCellRange` is called inside `computeCellWiseMatrices` and is the
-dominant cost shared across all spin blocks. The existing interface is extended to
-accept a multi-component `QuadratureValuesContainer`. K (the number of QVC components)
-fully encodes both the spin mode and the block layout — no extra parameters needed:
-
-```cpp
-// Single unified interface — K=1 recovers existing scalar behaviour:
-// K=1 → unpolarized:   output numCells × dofs²,      lda=dofs,   offset 0
-// K=2 → collinear:     output numCells × (2·dofs)²,  lda=2·dofs, diagonal blocks
-// K=4 → non-collinear: output numCells × (2·dofs)²,  lda=2·dofs, all four blocks
-void computeCellWiseMatrices(
-    const QuadratureValuesContainer<f, MS>& fBatch,  // K components per quad point
-    MemoryStorage<VT, MS>&                   cellMats); // size determined by K (see above)
-```
-
-Internal structure — S and all block offsets derived from K:
-```
-S = (K == 1) ? 1 : 2          // K=1 unpolarized, K=2 collinear, K=4 non-collinear
-getBasisValuesInCellRange(...)  // once for all K blocks
-for k in 0..K-1:
-    // derive (s_in, s_out) from k:
-    //   K=1: (0,0)
-    //   K=2: s_in=s_out=k        (diagonal)
-    //   K=4: s_in=k/2, s_out=k%2 (all blocks)
-    offset = s_in * dofs * (S*dofs) + s_out * dofs
-    gemm(basisVals, diag(fBatch_k), basisVals^T)
-        → write into cellMats[cell] at offset, row-stride = S*dofs
-```
-
-**`fBatch` IS the V_xc QVC from `exc[ρ]` — same component layout, no reformatting.**
-`ExchangeCorrelationFE::getLocal()` evaluates `exc[ρ]` → receives V_xc QVC from the
-XC library → passes it directly as `fBatch`:
+`QuadratureValuesContainer` already carries `numComponents = K`. The existing
+`computeCellWiseMatrices` interface is unchanged — `getLocal()` passes the K-component
+V_xc QVC directly and receives K `dofs×dofs` matrices (one per component), with basis
+values computed once internally. No new overload needed.
 
 ```
 Unpolarized (K=1):
   density QVC:  numCells × Q × 1    [ρ]
-  V_xc QVC:     numCells × Q × 1    [V_xc]              ← fBatch directly
+  V_xc QVC:     numCells × Q × 1    [V_xc]
+  output:       numCells × 1 × dofs²  → placed at diagonal block (0,0) of dofs² buffer
 
 Collinear (K=2):
   density QVC:  numCells × Q × 2    [ρ_↑, ρ_↓]
-  V_xc QVC:     numCells × Q × 2    [V_xc^↑, V_xc^↓]   ← fBatch directly
+  V_xc QVC:     numCells × Q × 2    [V_xc^↑, V_xc^↓]
+  output:       numCells × 2 × dofs²  → block-copied to diagonal blocks (0,0),(1,1) of (S·dofs)²
 
 NonCollinear (K=4):
   density QVC:  numCells × Q × 4    [ρ_↑↑, ρ_↑↓, ρ_↓↑, ρ_↓↓]
-  V_xc QVC:     numCells × Q × 4    [V_xc^{↑↑}, …, V_xc^{↓↓}]  ← fBatch directly
+  V_xc QVC:     numCells × Q × 4    [V_xc^{↑↑}, …, V_xc^{↓↓}]
+  output:       numCells × 4 × dofs²  → block-copied to all four blocks of (S·dofs)²
 ```
 
-The spin-block assembly is entirely inside `computeCellWiseMatrices` — `getLocal()`
-just passes the V_xc QVC and receives the fully assembled `numCells × (S·dofs)²` buffer.
+Each component's `getLocal()` calls `computeCellWiseMatrices` once with the K-component
+QVC, then does K strided block-copies into the `(S·dofs)²` H buffer at the appropriate
+`(s_in·dofs, s_out·dofs)` offsets. Spin-block assembly lives entirely in `getLocal()`.
 
 ---
 
@@ -452,15 +428,6 @@ multivector type. The type encodes gather strategy at compile time — no runtim
 branching, no extra spin parameters, no `spinAwareCellLocalIds` array.
 
 ```cpp
-// ── Unpolarized (MultiVector, S=1) ─────────────────────────────────────────
-// Existing logic: numComponents=N, spatial node indices, totalCellDofs=Σd_k
-// Output BLAS: N × d_k per cell
-static void copyFieldToCellWiseData(
-  const MultiVector<VT, MS>&  X,
-  const size_type*             cellLocalIdsStartPtr,
-  const size_type              totalCellDofs,
-  VT*                          cellWiseStorage);
-
 // ── Collinear (MultiVectorProductSpaceBlocked) ──────────────────────────────
 // Spatial-flat gather: numComponents=S*N, spatial node indices, totalCellDofs=Σd_k
 // Output BLAS: S*N × d_k per cell
@@ -471,30 +438,41 @@ static void copyFieldToCellWiseData(
   const size_type                                 totalCellDofs,        // Σd_k
   VT*                                             cellWiseStorage);
 
-// ── Non-collinear (MultiVectorProductSpace) ─────────────────────────────────
+// ── Unpolarized (S=1) + Non-collinear (S=2) (MultiVectorProductSpace) ───────
 // Spin-aware gather: numComponents=N, virtual DOF index i*S+s computed inline
-// cellLocalIdsStartPtr unchanged (spatial indices); totalSpinDofs = S*Σd_k
+// cellLocalIdsStartPtr: spatial indices unchanged; totalCellDofs=Σd_k (not S*Σd_k)
 // Output BLAS: N × S*d_k per cell
+// S=1 (unpolarized): virtualId=spatialId*1+0=spatialId — degenerates to existing path
 // No spinAwareCellLocalIds array — virtualId = spatialId * S + s computed per thread
 static void copyFieldToCellWiseData(
   const MultiVectorProductSpace<VT, MS>&  X,
-  const size_type*                         cellLocalIdsStartPtr,   // spatial, unchanged
-  const size_type                          totalCellDofs,           // Σd_k (not S*Σd_k)
+  const size_type*                         cellLocalIdsStartPtr,
+  const size_type                          totalCellDofs,
   VT*                                      cellWiseStorage);
 ```
 
-Symmetric `addCellWiseDataToFieldData` overloads follow the same three signatures.
+Overload resolution is automatic: `MultiVectorProductSpaceBlocked` IS-A `MultiVectorProductSpace`,
+so the compiler picks the most-derived match — collinear gets the Blocked overload, unpolarized
+and non-collinear get the ProductSpace overload. No `MultiVector` base overload needed — all
+callers hold a typed product-space object.
 
-**All raw pointer overloads (the existing `(const ValueType* data, size_type numComponents, ...)`
-signatures) are removed.** Every caller passes a typed multivector object.
+Symmetric `addCellWiseDataToFieldData` overloads follow the same two signatures.
+
+**Raw pointer overloads removed from the ksdft-facing public API.** Every ksdft caller
+(in `computeAxCellWise` / `computeAxCellWiseOptimized`) passes a typed product-space object.
+
+**Exception — `FEBasisOperations::interpolate`:** `interpolate` takes `const MultiVector<VT,MS>& X`
+(base type, spin-agnostic). It calls `copyFieldToCellWiseData` with `X.data()` and
+`numComponents = X.getNumberComponents() = S*N` — a purely spatial gather treating all S*N
+components as independent. For this case the existing raw pointer overload is retained as an
+internal utility (not the ksdft hot path). `interpolate` itself is unchanged.
 
 ### Internal kernel logic per overload
 
 | Overload | `numComponents` | DOF loop iterations | Address formula |
 |---|---|---|---|
-| `MultiVector` | `N` | `Σd_k` | `data[spatialId * N + n]` |
 | `MultiVectorProductSpaceBlocked` | `S*N` | `Σd_k` | `data[spatialId * S*N + comp]` |
-| `MultiVectorProductSpace` | `N` | `S * Σd_k` (inner loop over s) | `data[(spatialId*S + s) * N + n]` |
+| `MultiVectorProductSpace` (S=1 or S=2) | `N` | `S * Σd_k` (inner loop over s) | `data[(spatialId*S + s) * N + n]` |
 
 The non-collinear kernel loops `s = 0..S-1` and writes rows `s*d_k...(s+1)*d_k - 1`
 of the output. `S = X.numSpaces()` is extracted from the multivector object — no
@@ -654,12 +632,11 @@ treating all `S*N` orbital columns as independent. No `dynamic_cast`, no spin kn
 `QuadratureValuesContainer` allocated with `Nflattened = S*N` components at call site.
 Works identically for unpolarized, collinear, and non-collinear — **zero changes**.
 
-### 6.2 `computeCellWiseMatrices` — **one new unified overload** (see §4)
+### 6.2 `computeCellWiseMatrices` — **unchanged** (see §4)
 
-Existing scalar overload (K=1) unchanged. New unified overload accepts K-component
-QVC (`K=1,2,4`), computes basis values once, writes all K spin-block results directly
-into the `numCells × (S·dofs)²` output buffer. K encodes the spin mode internally —
-no extra parameters. See §4 for full interface and block-offset derivation.
+No new overload. `QuadratureValuesContainer` already carries K components; passing a
+K-component V_xc QVC produces K `dofs×dofs` output matrices in one call. Each
+Hamiltonian component's `getLocal()` block-copies those K results into `(S·dofs)²`.
 
 ---
 
@@ -680,8 +657,7 @@ KohnShamEigenSolver::solve(H, BInv, X, eigenValues, ...)
       → RayleighRitzEigenSolver::solve(H, eigenValues, X, ...)
           // same MultiVector& signature; dynamic_cast inside selects path:
           // MultiVectorProductSpaceBlocked* → blocked/collinear ELPA loop
-          // MultiVectorProductSpace*        → coupled/non-collinear single ELPA
-          // else                            → existing scalar path (plain MultiVector)
+          // MultiVectorProductSpace*        → coupled (unpolarized S=1 + non-collinear S=2)
 ```
 
 ### `RayleighRitzEigenSolver::solve` — `dynamic_cast` dispatch, no new public overloads
@@ -713,21 +689,19 @@ EigenSolverError solve(const OpContext& A, std::vector<RealType>& eigenValues,
         return success;
     }
 
-    if (auto* Xp = dynamic_cast<MultiVectorProductSpace<VT,MS>*>(&X)) {
-        // compiler picks ProductSpace specialisation — single ELPA call
-        ScaLAPACKMatrix<VT> P(...);
-        MultiVectorOps::project(A, *Xp, P, *d_elpaScala,
-                                *d_XinBatch, *d_XoutBatch, d_scratchSBlock,
-                                d_eigenVecBatchSize);
-        elpa_eigenvectors(..., P..., eigenValues...);
-        if (computeEigenVectors)
-            MultiVectorOps::rotate(*Xp, Q, *d_elpaScala,
-                                   d_scratchRotBlock, d_scratchRotMatBlock);
-        return success;
-    }
-
-    // existing scalar path — plain MultiVector, entirely unchanged
-    ...
+    // Blocked check above covers collinear; all remaining callers are ProductSpace
+    // (unpolarized S=1 degenerates correctly — single ELPA, N×N projected matrix)
+    auto* Xp = dynamic_cast<MultiVectorProductSpace<VT,MS>*>(&X);
+    // (assert Xp != nullptr — no plain MultiVector callers exist in the new design)
+    ScaLAPACKMatrix<VT> P(...);
+    MultiVectorOps::project(A, *Xp, P, *d_elpaScala,
+                            *d_XinBatch, *d_XoutBatch, d_scratchSBlock,
+                            d_eigenVecBatchSize);
+    elpa_eigenvectors(..., P..., eigenValues...);
+    if (computeEigenVectors)
+        MultiVectorOps::rotate(*Xp, Q, *d_elpaScala,
+                               d_scratchRotBlock, d_scratchRotMatBlock);
+    return success;
 }
 ```
 
@@ -824,18 +798,6 @@ public:
       MemoryStorage<scalar_type<VTO,VTOp>,MS>&          scratchSBlock,
       size_type                                         batchSize = 0);
 
-    // Base (plain MultiVector): existing scalar path unchanged.
-    template <typename VTO, typename VTOp, utils::MemorySpace MS>
-    static void project(
-      const OperatorContext<VTO,VTOp,MS>&               Op,
-      MultiVector<VTOp,MS>&                             X,
-      ScaLAPACKMatrix<scalar_type<VTO,VTOp>>&           P,
-      const ElpaScalapackManager&                       elpa,
-      MultiVector<VTOp,MS>&                             scratchXin,
-      MultiVector<VTOp,MS>&                             scratchXout,
-      MemoryStorage<scalar_type<VTO,VTOp>,MS>&          scratchSBlock,
-      size_type                                         batchSize = 0);
-
     // ---------- rotate ----------
 
     // Blocked: loop s, subspaceRotation(X.data()+s*N, M, N, lda=S*N, Qs[s]).
@@ -858,18 +820,10 @@ public:
       MemoryStorage<VT,MS>&                             scratchRotBlock,   // M×S*N temp
       MemoryStorage<VT,MS>&                             scratchRotMatBlock);
 
-    // Base: existing scalar path unchanged.
-    template <typename VT, utils::MemorySpace MS>
-    static void rotate(
-      MultiVector<VT,MS>&                               X,
-      const ScaLAPACKMatrix<VT>&                        Q,
-      const ElpaScalapackManager&                       elpa,
-      MemoryStorage<VT,MS>&                             scratchRotBlock,
-      MemoryStorage<VT,MS>&                             scratchRotMatBlock);
-
     // ---------- orthonormalize ----------
 
-    // Same three specialisations (Blocked / ProductSpace / MultiVector).
+    // Two specialisations (Blocked / ProductSpace). No base MultiVector overload —
+    // all callers hold a typed product-space object.
     // Scratch: overlap ScaLAPACKMatrix + Cholesky temp — all passed in by caller.
     template <typename VT, utils::MemorySpace MS>
     static void orthonormalize(
@@ -884,34 +838,27 @@ public:
       const ElpaScalapackManager&                       elpa,
       ScaLAPACKMatrix<VT>&                              scratchOverlap,
       MemoryStorage<VT,MS>&                             scratchSBlock);
-
-    template <typename VT, utils::MemorySpace MS>
-    static void orthonormalize(
-      MultiVector<VT,MS>&                               X,
-      const ElpaScalapackManager&                       elpa,
-      ScaLAPACKMatrix<VT>&                              scratchOverlap,
-      MemoryStorage<VT,MS>&                             scratchSBlock);
 };
 ```
 
 **Call flow from `RayleighRitzEigenSolver`:**
 
 ```cpp
-// ONE dynamic_cast in solve() — inline branches, no helper methods
+// One conditional cast (Blocked); ProductSpace cast is unconditional — no plain MultiVector callers.
 if (auto* Xb = dynamic_cast<MultiVectorProductSpaceBlocked<VT,MS>*>(&X)) {
     // compiler picks Blocked specialisation at compile time
     MultiVectorOps::project(Op, *Xb, Ps, elpa,
                             d_scratchXin, d_scratchXout, d_scratchSBlock);
     MultiVectorOps::rotate (*Xb, Qs, elpa,
                             d_scratchRotBlock, d_scratchRotMatBlock);
+    return success;
 }
-if (auto* Xp = dynamic_cast<MultiVectorProductSpace<VT,MS>*>(&X)) {
-    // compiler picks ProductSpace specialisation at compile time
-    MultiVectorOps::project(Op, *Xp, P, elpa,
-                            d_scratchXin, d_scratchXout, d_scratchSBlock);
-    MultiVectorOps::rotate (*Xp, Q, elpa,
-                            d_scratchRotBlock, d_scratchRotMatBlock);
-}
+// All remaining callers are MultiVectorProductSpace (unpolarized S=1 or non-collinear S=2)
+auto* Xp = static_cast<MultiVectorProductSpace<VT,MS>*>(&X);
+MultiVectorOps::project(Op, *Xp, P, elpa,
+                        d_scratchXin, d_scratchXout, d_scratchSBlock);
+MultiVectorOps::rotate (*Xp, Q, elpa,
+                        d_scratchRotBlock, d_scratchRotMatBlock);
 ```
 
 `RayleighRitzEigenSolver` owns all scratch (as it already does via `MultivectorScratch`)
@@ -927,15 +874,15 @@ Goal: no intermediate contiguous copy of a spin-s block; pointer arithmetic + ex
 | Location | Copy needed? | Reason / mechanism |
 |---|---|---|
 | **`MultiVectorOps::project` blocked** | No | Static specialisation; blocked loop uses `Xs_ptr=data+s*N, lda=S*N` — valid BLAS strided submatrix; scratch passed by caller |
-| **`MultiVectorOps::project` coupled/scalar** | No | Full M×S*N buffer; scratch passed by caller |
-| **`MultiVectorOps::rotate` coupled/scalar** | One M×S*N temp (unavoidable) | In-place X=X*Q always needs output buffer; passed as `scratchRotBlock` |
+| **`MultiVectorOps::project` coupled (ProductSpace)** | No | Full M×S*N buffer; S=1 degenerates to N×N; scratch passed by caller |
+| **`MultiVectorOps::rotate` coupled (ProductSpace)** | One M×S*N temp (unavoidable) | In-place X=X*Q always needs output buffer; passed as `scratchRotBlock` |
 | **`MultiVectorOps::rotate` blocked** | One M×N temp, reused across s | S× smaller than coupled; same `scratchRotBlock` reused each s iteration |
-| **Orthonormalization** (all specialisations) | No | Blocked: `Xs_ptr + lda` trick; all scratch passed by caller |
+| **Orthonormalization** (both specialisations) | No | Blocked: `Xs_ptr + lda` trick; all scratch passed by caller |
 | **`ChebyshevFilter` scratch** | No | `eigenVectorBatchSize=S*N` → batch IS the full spin-coupled multivector; `stridedBlockCopy` copies all S*N columns in one shot; H applied via `d_spinMode` switch in `KohnShamOperatorContextFE::apply` — no spin-block extraction, no type inspection of batch buffer |
 | **`computeAxCellWise` collinear branch** | No | `gemmStridedVarBatched` reads X_s via `ptr+s*N, lda=S*N` — pointer arithmetic within the cell buffer |
 | **`computeAxCellWise` else-branch (unpolarized/non-collinear)** | No | Single GEMM on full N×S*d_k cell buffer; S=1 degenerates to existing |
 | **Cell gather (`vectorToCell`) collinear** | Necessary layout transform | M×S×N → S*N×d_k (BLAS); spatial-flat, `copyFieldToCellWiseData(Blocked)` |
-| **Cell gather (`vectorToCell`) non-collinear** | Necessary layout transform | M×S×N → N×S*d_k (BLAS); spin-aware, `copyFieldToCellWiseData(ProductSpace)`, virtualId=spatialId*S+s inline |
+| **Cell gather (`vectorToCell`) non-collinear + unpolarized** | Necessary layout transform | M×S×N → N×S*d_k (BLAS); spin-aware, `copyFieldToCellWiseData(ProductSpace)`, virtualId=spatialId*S+s inline; S=1 degenerates to existing spatial gather |
 | **Cell scatter (`cellToVector`)** | Necessary layout transform | Mirrors gather; typed `addCellWiseDataToFieldData` overload |
 | **`getLocal()` spin-independent (KineticFE etc.)** | No intermediate | `dofs×dofs` result placed into diagonal block via strided block-copy: `dst_ptr = H_cell + s*dofs*(S*dofs+1)`, `ldb=S*dofs` |
 | **`getLocal()` XC non-collinear** | No intermediate | Each `dofs×dofs` block placed at `H_cell + s_in*dofs*(S*dofs) + s_out*dofs`, `ldb=S*dofs` |
@@ -1016,8 +963,8 @@ No spin logic, no explicit ELPA calls, no `MultiVectorOps` calls in `KohnShamEig
 |---|---|---|---|
 | MultiVector type | `MultiVectorProductSpace` (S=1) | `MultiVectorProductSpaceBlocked` (S=2) | `MultiVectorProductSpace` (S=2) |
 | H buffer shape | `numCells × dofs²` | `numCells × (S·dofs)²` (off-diag zero) | `numCells × (S·dofs)²` (full) |
-| `computeCellWiseMatrices` calls | 1 | S | S² |
-| Cell gather format (BLAS) | `N × d_k` | `S*N × d_k` (spatial-flat) | `N × S*d_k` (spin-aware, virtual DOF `i*S+s`) |
+| `computeCellWiseMatrices` calls per component | 1 (K=1 QVC) | 1 (K=2 QVC) | 1 (K=4 QVC) |
+| Cell gather format (BLAS) | `N × d_k` (spin-aware S=1 degenerate) | `S*N × d_k` (spatial-flat) | `N × S*d_k` (spin-aware, virtual DOF `i*S+s`) |
 | Cell GEMM path | else-branch of `computeAxCellWise` (numCells batched) | if-branch of `computeAxCellWise` (S×numCells batched) | else-branch of `computeAxCellWise` (numCells batched) |
 | FLOPs per cell (S=2) | `N·dofs²` (S=1 degenerate) | `2·N·dofs²` (diag blocks only) | `4·N·dofs²` (full H) |
 | Dispatch in `apply` | `d_spinMode` if/else (else-branch) | `d_spinMode` if/else (if-branch) | `d_spinMode` if/else (else-branch) |
@@ -1051,15 +998,17 @@ block-copy), not in `linearAlgebra/`.
 
 ```
 src/basis/FEBasisOperations.h / .t.cpp
-  ← computeCellWiseMatrices: new batched overload (K f components, writes directly
-    into numCells×(S·dofs)² buffer at blockOffsets[k]; basis values gathered once)
-  ← existing scalar overload unchanged
+  ← computeCellWiseMatrices: unchanged; QVC numComponents=K already encodes spin blocks;
+    each Hamiltonian component's getLocal() passes K-component QVC and block-copies
+    the K dofs×dofs outputs into (S·dofs)² (no new overload needed)
 
 src/basis/FECellWiseDataOperations.h / .cpp / DeviceKernels
   ← raw pointer overloads of copyFieldToCellWiseData / addCellWiseDataToFieldData REMOVED
-  ← three typed overloads added as clean public API: MultiVector (unchanged logic),
-    MultiVectorProductSpaceBlocked (spatial-flat, numComponents=S*N),
-    MultiVectorProductSpace (spin-aware, numComponents=N, virtualId=spatialId*S+s inline)
+  ← two typed overloads added as clean public API:
+      MultiVectorProductSpaceBlocked (spatial-flat, numComponents=S*N),
+      MultiVectorProductSpace (spin-aware, numComponents=N, virtualId=spatialId*S+s inline;
+        S=1 unpolarized degenerates to existing spatial gather)
+  ← no base MultiVector overload — all callers hold a typed product-space object
   ← gather/scatter primitives only (typed public overloads + internal spatialFlatGather /
     spinAwareGather helpers); no computeAxCellWise* functions here
 
@@ -1074,7 +1023,11 @@ src/ksdft/KohnShamOperatorContextFE.h / .t.cpp
   ← no named spin forks, no isBlockDiagonal parameter anywhere
 
 src/ksdft/KohnShamEigenSolver.h / .t.cpp
-  ← SpinMode dispatch: unpolarized (existing RayleighRitz), collinear (ELPA loop via blocked overloads), non-collinear (single ELPA via coupled overloads)
+  ← constructs typed product-space multivector per SpinMode:
+      unpolarized → MultiVectorProductSpace(S=1) → RayleighRitz ProductSpace overload (single ELPA, degenerates to N×N)
+      collinear   → MultiVectorProductSpaceBlocked(S=2) → RayleighRitz Blocked overload (ELPA loop)
+      non-collinear → MultiVectorProductSpace(S=2) → RayleighRitz ProductSpace overload (single ELPA, S*N×S*N)
+  ← sets eigenVectorBatchSize=S*N for spin cases (=N for unpolarized)
 
 src/ksdft/KohnShamDFT.h / .t.cpp
   ← SpinMode propagation
@@ -1103,7 +1056,6 @@ src/ksdft/DensityCalculator.h / .t.cpp
 src/linearAlgebra/MultiVector.*            (base class, not modified)
 src/linearAlgebra/ChebyshevFilteredEigenSolver.*   (unchanged; caller controls batchSize)
 src/linearAlgebra/ChebyshevFilter.*
-src/ksdft/KohnShamEigenSolver.*            (constructs right type; passes eigenVectorBatchSize=S*N for spin)
 src/basis/FEBasisOperations::interpolate
 src/basis/EFEConstraintsLocalDealii.*      (see §11.1 below)
 src/basis/CFEConstraintsLocalDealii.*
@@ -1158,10 +1110,11 @@ src/linearAlgebra/LanczosExtremeEigenSolver.h / .t.cpp
   ← spin callers pass MultiVectorProductSpace(mpiPattern, ctx, S, /*numVectorsPerSpace=*/1) as initial guess
 
 src/linearAlgebra/RayleighRitzEigenSolver.h / .t.cpp
-  ← existing solve(MultiVector&) extended: two inline dynamic_cast branches added;
-    no new public overloads, no private helper methods
-  ← Blocked branch calls MultiVectorOps::project/rotate with *Xb (Blocked specialisation)
-  ← ProductSpace branch calls MultiVectorOps::project/rotate with *Xp (ProductSpace specialisation)
+  ← existing solve(MultiVector&) extended: one if dynamic_cast to Blocked + unconditional
+    ProductSpace cast (no plain MultiVector path); no new public overloads, no private helpers
+  ← Blocked branch: MultiVectorOps::project/rotate Blocked overloads (ELPA loop)
+  ← ProductSpace path: MultiVectorOps::project/rotate ProductSpace overloads (single ELPA;
+    S=1 unpolarized degenerates to N×N projected matrix, identical to old scalar path)
   ← computeXTransOpX: add lda parameter (default = numVec); body unchanged
 
 src/linearAlgebra/ElpaScalapackOperations.h / .t.cpp
@@ -1169,8 +1122,9 @@ src/linearAlgebra/ElpaScalapackOperations.h / .t.cpp
   ← fillParallelOverlapMatrix: add lda parameter (default = N); body unchanged
 
 src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
-  ← body of orthonormalization moved to MultiVectorOps::orthonormalize
+  ← body of orthonormalization moved to MultiVectorOps::orthonormalize (two overloads)
   ← thin wrapper remains calling MultiVectorOps::orthonormalize with lda = X.numVectors()
+  ← no base MultiVector overload in MultiVectorOps::orthonormalize
 ```
 
 ---
@@ -1181,10 +1135,10 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 |---|---|
 | 1 | `MultiVectorProductSpace` — derives from `MultiVector`; constructor, `numSpaces()`, `numVectorsPerSpace()`. |
 | 2 | `MultiVectorProductSpaceBlocked` — derives from `MultiVectorProductSpace`; inherits constructor via `using`. |
-| 3 | `MultiVectorOps`: static class wrapping `computeXTransOpX` / `subspaceRotation` with `lda` param; three specialisations per function. |
+| 3 | `MultiVectorOps`: static class wrapping `computeXTransOpX` / `subspaceRotation` with `lda` param; two specialisations per function (Blocked / ProductSpace). |
 | 4 | `MultiVectorOps::project` — coupled overload (single S*N×S*N) and blocked overload (S independent N×N). |
 | 5 | `MultiVectorOps::rotate` — coupled overload (same Q) and blocked overload (S independent Q_s). |
-| 6 | `FECellWiseDataOperations`: remove raw pointer overloads; add three typed overloads of `copyFieldToCellWiseData` / `addCellWiseDataToFieldData` (`MultiVector`, `MultiVectorProductSpaceBlocked` spatial-flat, `MultiVectorProductSpace` spin-aware with inline virtual DOF `spatialId*S+s`). |
+| 6 | `FECellWiseDataOperations`: remove raw pointer overloads; add two typed overloads of `copyFieldToCellWiseData` / `addCellWiseDataToFieldData` (`MultiVectorProductSpaceBlocked` spatial-flat; `MultiVectorProductSpace` spin-aware with inline virtual DOF `spatialId*S+s`, S=1 degenerates to unpolarized). No base `MultiVector` overload. |
 | 7 | `KohnShamOperatorContextFE` — `SpinMode` enum; store `d_spinMode`, `d_S`, `d_N` at construction; unified `numCells×(S·dofs)²` H buffer; `reinit`: zero H buffer + axpy over each component's `getLocal()` (block-copy into `(S·dofs)²` lives inside each component's `getLocal()`); private `computeAxCellWise` with one if/else on `d_spinMode` (collinear: spatial-flat gather + `S×numCells` GEMM; else: spin-aware gather + `numCells` GEMM, S=1 degenerates to existing); private `computeAxCellWiseOptimized` with own if/else on `d_spinMode`. |
 | 8 | `RayleighRitzEigenSolver` — extend existing `solve(MultiVector&)` with two inline `dynamic_cast` branches; `Blocked` → `MultiVectorOps::project/rotate` blocked overloads (ELPA loop); `ProductSpace` → coupled overloads (single ELPA). |
 | 9 | `LanczosExtremeEigenSolver` — change `d_initialGuess` and constructor/reinit param from `Vector` to `MultiVector`. |
