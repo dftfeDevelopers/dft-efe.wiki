@@ -252,7 +252,7 @@ The **only difference** between the two classes is the RayleighRitz dispatch:
 - `MultiVectorProductSpace`        — single ELPA call (unpolarized S=1, non-collinear S=2)
 - `MultiVectorProductSpaceBlocked` — ELPA loop over S independent eigenproblems (collinear S=2)
 
-H buffer layout, cell gather, and `computeAxCellWise` are **identical** for both classes.
+H buffer shape (`numCells × (S·dofs)²`) is **identical** for both classes. `computeAxCellWise` is a single private method in `KohnShamOperatorContextFE` that dispatches on `d_spinMode` — the gather format and GEMM shape differ by spin mode (see §5). `RayleighRitz` dispatch differs: `MultiVectorProductSpaceBlocked` → ELPA loop; `MultiVectorProductSpace` → single ELPA.
 
 ---
 
@@ -372,9 +372,8 @@ for (auto& h : d_hamiltonianComponents)
   axpy(1.0, h.getLocal(), d_HCellBuffer);   // all same shape: numCells × (S·dofs)²
 ```
 
-No spin logic in `KohnShamOperatorContextFE` — SpinMode is entirely encapsulated
-inside each Hamiltonian component. The operator only needs SpinMode for the
-`isBlockDiagonal` flag in `apply`.
+SpinMode is encapsulated inside each Hamiltonian component for H assembly. The operator
+stores `d_spinMode` for the if/else dispatch in `computeAxCellWise` (collinear vs else-branch).
 
 **What each component does internally in `getLocal()`:**
 
@@ -1182,14 +1181,13 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 | 1 | `MultiVectorProductSpace` — derives from `MultiVector`; constructor, `numSpaces()`, `numVectorsPerSpace()`. |
 | 2 | `MultiVectorProductSpaceBlocked` — derives from `MultiVectorProductSpace`; inherits constructor via `using`. |
 | 3 | `MultiVectorOps`: static class wrapping `computeXTransOpX` / `subspaceRotation` with `lda` param; three specialisations per function. |
-| 4 | `MultiVectorOps::project` — coupled overload (single N×N) and blocked overload (S × N×N). |
+| 4 | `MultiVectorOps::project` — coupled overload (single S*N×S*N) and blocked overload (S independent N×N). |
 | 5 | `MultiVectorOps::rotate` — coupled overload (same Q) and blocked overload (S independent Q_s). |
-| 6 | `FECellWiseDataOperations`: `N×(S·dofs)` gather/scatter kernels. |
-| 7 | `FECellWiseDataOperations`: product-space `computeAxCellWise` — `isBlockDiagonal` dispatch (per-cell `gemmStridedBatched` with `batchCount=S` vs single `gemm`). |
-| 8 | `KohnShamOperatorContextFE` — `SpinMode` enum, unified `(S·dofs)²` H buffer, S²/S/1 `computeCellWiseMatrices` calls + block-copy assembly in `reinit`, `isBlockDiagonal` flag in `apply`. |
+| 6 | `FECellWiseDataOperations`: remove raw pointer overloads; add three typed overloads of `copyFieldToCellWiseData` / `addCellWiseDataToFieldData` (`MultiVector`, `MultiVectorProductSpaceBlocked` spatial-flat, `MultiVectorProductSpace` spin-aware with inline virtual DOF `spatialId*S+s`). |
+| 7 | `KohnShamOperatorContextFE` — `SpinMode` enum; store `d_spinMode`, `d_S`, `d_N` at construction; unified `numCells×(S·dofs)²` H buffer; S²/S/1 `computeCellWiseMatrices` calls + block-copy assembly in `reinit`; private `computeAxCellWise` with one if/else on `d_spinMode` (collinear: spatial-flat gather + `S×numCells` GEMM; else: spin-aware gather + `numCells` GEMM, S=1 degenerates to existing); private `computeAxCellWiseOptimized` with own if/else on `d_spinMode`. |
+| 8 | `RayleighRitzEigenSolver` — extend existing `solve(MultiVector&)` with two inline `dynamic_cast` branches; `Blocked` → `MultiVectorOps::project/rotate` blocked overloads (ELPA loop); `ProductSpace` → coupled overloads (single ELPA). |
 | 9 | `LanczosExtremeEigenSolver` — change `d_initialGuess` and constructor/reinit param from `Vector` to `MultiVector`. |
-| 10 | `RayleighRitzEigenSolver` — coupled overload (single ELPA) and blocked overload (ELPA loop over S). |
-| 10 | `DensityCalculator` and `ExchangeCorrelationFE` per-space accumulation. |
+| 10 | `DensityCalculator` and `ExchangeCorrelationFE` — per-space density accumulation and XC potential assembly. |
 
 ---
 
@@ -1198,17 +1196,21 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 1. **Uniform `numOrbitals` per space.** Both classes assume the same `N` for every
    space index. Different `N_s` per block would require a partitioned layout.
 
-2. **`ElpaScalapackManager` sharing.** All `projectBlocked` calls produce `N×N`
-   matrices of equal size; they share one `ProcessGrid`.
+2. **`ElpaScalapackManager` sharing.** All `MultiVectorOps::project` blocked-overload
+   calls produce `N×N` matrices of equal size; they share one `ProcessGrid`.
 
 3. **Orthogonalisation for product spaces.** The Cholesky-GS overlap matrix (B overlap)
-   also needs product-space-aware projection. `projectProductSpace` and `projectBlocked`
-   handle B as well as H — just pass B as the operator.
+   also needs product-space-aware projection. `MultiVectorOps::project` (blocked and
+   ProductSpace overloads) handle B as well as H — just pass B as the operator.
 
-4. **Template vs runtime dispatch in `apply`.** The `isBlockDiagonal` bool is a
-   runtime flag. An alternative is to template `computeAxCellWise` on a compile-time
-   tag; this avoids the branch at the cost of additional instantiations.
+4. **Runtime dispatch in `apply` — resolved.** `d_spinMode` (enum stored in
+   `KohnShamOperatorContextFE`) is the sole dispatch mechanism. No `isBlockDiagonal`
+   flag. No compile-time template branching — `computeAxCellWise` is a single private
+   method with one if/else on `d_spinMode`.
 
-5. **H block-copy helper in `reinit`.** The S² scalar `computeCellWiseMatrices` calls
-   produce `dofs×dofs` outputs placed at `(s_in·dofs, s_out·dofs)` offsets inside the
-   `(S·dofs)×(S·dofs)` per-cell buffer. A small strided block-copy kernel handles this.
+5. **H block-copy helper in `getLocal()`.** Each Hamiltonian component's `getLocal()`
+   calls `computeCellWiseMatrices` to produce `dofs×dofs` blocks and places them at
+   `(s_in·dofs, s_out·dofs)` offsets inside the `(S·dofs)×(S·dofs)` per-cell buffer
+   via a small strided block-copy kernel. `getLocal()` returns the fully assembled
+   `numCells×(S·dofs)²` buffer. `KohnShamOperatorContextFE::reinit` only accumulates
+   these already-assembled buffers with `axpy`.
