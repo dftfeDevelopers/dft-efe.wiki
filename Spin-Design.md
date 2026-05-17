@@ -1066,7 +1066,8 @@ src/basis/FECellWiseDataOperations.h / .cpp / DeviceKernels
 src/ksdft/KohnShamOperatorContextFE.h / .t.cpp
   ← SpinMode enum; stores d_spinMode, d_S, d_N at construction
   ← unified numCells×(S·dofs)² H buffer
-  ← S²/S/1 calls to computeCellWiseMatrices + block-copy assembly in reinit
+  ← reinit: zero-fills H buffer then axpy-accumulates fully-assembled numCells×(S·dofs)²
+    buffers returned by each component's getLocal() (block-copy lives inside getLocal())
   ← apply calls single private computeAxCellWise(X, Y); one if/else on d_spinMode:
       if Collinear   → spatial-flat gather + S×numCells GEMM (diag H blocks)
       else           → spin-aware gather + numCells GEMM (full H; S=1 degenerates to existing)
@@ -1184,7 +1185,7 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 | 4 | `MultiVectorOps::project` — coupled overload (single S*N×S*N) and blocked overload (S independent N×N). |
 | 5 | `MultiVectorOps::rotate` — coupled overload (same Q) and blocked overload (S independent Q_s). |
 | 6 | `FECellWiseDataOperations`: remove raw pointer overloads; add three typed overloads of `copyFieldToCellWiseData` / `addCellWiseDataToFieldData` (`MultiVector`, `MultiVectorProductSpaceBlocked` spatial-flat, `MultiVectorProductSpace` spin-aware with inline virtual DOF `spatialId*S+s`). |
-| 7 | `KohnShamOperatorContextFE` — `SpinMode` enum; store `d_spinMode`, `d_S`, `d_N` at construction; unified `numCells×(S·dofs)²` H buffer; S²/S/1 `computeCellWiseMatrices` calls + block-copy assembly in `reinit`; private `computeAxCellWise` with one if/else on `d_spinMode` (collinear: spatial-flat gather + `S×numCells` GEMM; else: spin-aware gather + `numCells` GEMM, S=1 degenerates to existing); private `computeAxCellWiseOptimized` with own if/else on `d_spinMode`. |
+| 7 | `KohnShamOperatorContextFE` — `SpinMode` enum; store `d_spinMode`, `d_S`, `d_N` at construction; unified `numCells×(S·dofs)²` H buffer; `reinit`: zero H buffer + axpy over each component's `getLocal()` (block-copy into `(S·dofs)²` lives inside each component's `getLocal()`); private `computeAxCellWise` with one if/else on `d_spinMode` (collinear: spatial-flat gather + `S×numCells` GEMM; else: spin-aware gather + `numCells` GEMM, S=1 degenerates to existing); private `computeAxCellWiseOptimized` with own if/else on `d_spinMode`. |
 | 8 | `RayleighRitzEigenSolver` — extend existing `solve(MultiVector&)` with two inline `dynamic_cast` branches; `Blocked` → `MultiVectorOps::project/rotate` blocked overloads (ELPA loop); `ProductSpace` → coupled overloads (single ELPA). |
 | 9 | `LanczosExtremeEigenSolver` — change `d_initialGuess` and constructor/reinit param from `Vector` to `MultiVector`. |
 | 10 | `DensityCalculator` and `ExchangeCorrelationFE` — per-space density accumulation and XC potential assembly. |
