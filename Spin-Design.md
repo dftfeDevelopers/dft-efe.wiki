@@ -21,10 +21,25 @@ Flat:     data[i*S*N + s*N + n]
 - `s` = space index (0..S-1)
 - `n` = orbital index (0..N-1)
 
-Cell gather → `N × (S·d)` row-major:
+Two cell gather formats — selected by the multivector type passed to `copyFieldToCellWiseData`:
+
 ```
-X_cell[n, s*d + c]  =  X_flat[global_dof[c] * S*N + s*N + n]
-Flat: X_cell[n*(S*d) + s*d + c]
+Collinear  (MultiVectorProductSpaceBlocked):
+  numComponents = S*N,  cellLocalIds = spatial node indices (Σd_k entries)
+  Output (C row-major): Σd_k × S*N   →  per cell: d_k × S*N
+  BLAS:  S*N × d_k
+  Spin-s block: ptr = xCell + s*N,  lda = S*N   (no copy, valid BLAS strided submatrix)
+
+Non-collinear  (MultiVectorProductSpace):
+  numComponents = N,  cellLocalIds = virtual spin-DOF indices i*S+s  (S*Σd_k entries)
+  virtualId computed inline as spatialId * S + s — no separate spinAwareCellLocalIds array
+  Output (C row-major): S*Σd_k × N  →  per cell: S*d_k × N
+  BLAS:  N × S*d_k
+
+Unpolarized  (MultiVector):
+  numComponents = N,  cellLocalIds = spatial node indices (Σd_k entries)
+  Output (C row-major): Σd_k × N   →  per cell: d_k × N
+  BLAS:  N × d_k
 ```
 
 ---
@@ -416,86 +431,111 @@ just passes the V_xc QVC and receives the fully assembled `numCells × (S·dofs)
 
 ---
 
-## 5. `FECellWiseOperations` — one new product-space overload
-
-Existing scalar overload (unpolarized, S=1) is untouched.
-One new overload handles both `MultiVectorProductSpace` and `MultiVectorProductSpaceBlocked`:
+## 5. `FECellWiseDataOperations` — typed overloads replace raw pointer API
 
 ```
 File modified:
-  src/basis/FECellWiseDataOperations.h / .cpp (or DeviceKernels equivalent)
+  src/basis/FECellWiseDataOperations.h / .cpp / DeviceKernels
 ```
+
+### Gather API — typed overloads, raw pointer implementations removed
+
+`copyFieldToCellWiseData` and `addCellWiseDataToFieldData` are overloaded on the
+multivector type. The type encodes gather strategy at compile time — no runtime
+branching, no extra spin parameters, no `spinAwareCellLocalIds` array.
 
 ```cpp
-// Takes MultiVector& always — no derived-type overload.
-// Caller (KohnShamOperatorContextFE) passes spin params explicitly since it owns SpinMode.
-// isBlockDiagonal = true  → collinear:     S GEMMs via ptr arithmetic to diagonal blocks
-// isBlockDiagonal = false → non-collinear: 1 GEMM over full H_cell[S·dofs × S·dofs]
+// ── Unpolarized (MultiVector, S=1) ─────────────────────────────────────────
+// Existing logic: numComponents=N, spatial node indices, totalCellDofs=Σd_k
+// Output BLAS: N × d_k per cell
+static void copyFieldToCellWiseData(
+  const MultiVector<VT, MS>&  X,
+  const size_type*             cellLocalIdsStartPtr,
+  const size_type              totalCellDofs,
+  VT*                          cellWiseStorage);
+
+// ── Collinear (MultiVectorProductSpaceBlocked) ──────────────────────────────
+// Spatial-flat gather: numComponents=S*N, spatial node indices, totalCellDofs=Σd_k
+// Output BLAS: S*N × d_k per cell
+// Spin-s block: ptr = xCell + s*N,  lda = S*N  (valid BLAS strided submatrix, no copy)
+static void copyFieldToCellWiseData(
+  const MultiVectorProductSpaceBlocked<VT, MS>&  X,
+  const size_type*                                cellLocalIdsStartPtr,
+  const size_type                                 totalCellDofs,        // Σd_k
+  VT*                                             cellWiseStorage);
+
+// ── Non-collinear (MultiVectorProductSpace) ─────────────────────────────────
+// Spin-aware gather: numComponents=N, virtual DOF index i*S+s computed inline
+// cellLocalIdsStartPtr unchanged (spatial indices); totalSpinDofs = S*Σd_k
+// Output BLAS: N × S*d_k per cell
+// No spinAwareCellLocalIds array — virtualId = spatialId * S + s computed per thread
+static void copyFieldToCellWiseData(
+  const MultiVectorProductSpace<VT, MS>&  X,
+  const size_type*                         cellLocalIdsStartPtr,   // spatial, unchanged
+  const size_type                          totalCellDofs,           // Σd_k (not S*Σd_k)
+  VT*                                      cellWiseStorage);
+```
+
+Symmetric `addCellWiseDataToFieldData` overloads follow the same three signatures.
+
+**All raw pointer overloads (the existing `(const ValueType* data, size_type numComponents, ...)`
+signatures) are removed.** Every caller passes a typed multivector object.
+
+### Internal kernel logic per overload
+
+| Overload | `numComponents` | DOF loop iterations | Address formula |
+|---|---|---|---|
+| `MultiVector` | `N` | `Σd_k` | `data[spatialId * N + n]` |
+| `MultiVectorProductSpaceBlocked` | `S*N` | `Σd_k` | `data[spatialId * S*N + comp]` |
+| `MultiVectorProductSpace` | `N` | `S * Σd_k` (inner loop over s) | `data[(spatialId*S + s) * N + n]` |
+
+The non-collinear kernel loops `s = 0..S-1` and writes rows `s*d_k...(s+1)*d_k - 1`
+of the output. `S = X.numSpaces()` is extracted from the multivector object — no
+separate parameter.
+
+### `computeAxCellWise` — gather + GEMM dispatch
+
+```cpp
+// isBlockDiagonal = true  → collinear:     S×numCells batched GEMM (diag H blocks)
+// isBlockDiagonal = false → non-collinear: numCells batched GEMM (full H)
 void computeAxCellWise(
-  const MultiVector<VT, MS>&           X,                  // N × (S·dofs) gather
-  const MemoryStorage<VT, MS>&         HcellBuf,           // numCells × (S·dofs)²
-  MultiVector<VT, MS>&                 Y,
-  const size_type                      numSpaces,          // S — from KohnShamOperatorContextFE
-  const size_type                      numVectorsPerSpace, // N — from KohnShamOperatorContextFE
-  const bool                           isBlockDiagonal);   // (spinMode == Collinear)
+  const MultiVector<VT, MS>&    X,
+  const MemoryStorage<VT, MS>&  HcellBuf,       // numCells × (S·dofs)²
+  MultiVector<VT, MS>&          Y,
+  const bool                    isBlockDiagonal);
 ```
 
-No `dynamic_cast` needed — `KohnShamOperatorContextFE` already knows SpinMode at
-construction time and passes the three spin params explicitly. This keeps `basis/`
-completely physics-agnostic while avoiding runtime type queries.
+**Non-collinear path — spin-aware gather, ONE `gemmStridedVarBatched(numCells)`:**
 
-Since each cell has a different number of dofs per cell `d_k`, a uniform strided-batched
-GEMM across all cells is not possible. Following the existing `variableStridedBatchedGemm`
-pattern, one stream is launched per cell (all concurrent). Within each cell `d_k` is
-fixed, so a strided-batched GEMM with `batchCount = S` handles the spin blocks.
-
-Both paths use the existing `gemmStridedVarBatched` infrastructure — variable strides
-handle the variable `d_k` per cell.
-
-Two gather formats are needed (both are new spin-aware kernels in
-`FECellWiseDataOperations`):
-
-```
-Spin-aware gather  → xCellValues_spin  (S*N × S*d_k per cell)
-                     xCellValues_spin[s*N+n, s'*d_k+j] = X[DOF_j, s', n]
-                     Used for the H_cell GEMM (non-collinear)
-
-Spatial flat gather → xCellValues_flat  (S*N × d_k per cell)
-                     xCellValues_flat[s*N+n, j] = X[DOF_j, s, n]
-                     Used for the H_cell GEMM (collinear, lda offset trick)
-                     and for applyCconjtransOnX in computeAxCellWiseOptimized
-```
-
-**Non-collinear path (`isBlockDiagonal = false`) — ONE `gemmStridedVarBatched` over cells:**
-
-Gather produces `S*N × S*d_k`. Each cell has a `(S*d_k)×(S*d_k)` H and a
-`S*N×(S*d_k)` X — single batched GEMM, no accumulation trick needed:
+Gather via `copyFieldToCellWiseData(MultiVectorProductSpace, ...)` →
+`xCellValues_spin` BLAS `N × S*d_k` per cell.
 
 ```
 gemmStridedVarBatched(batchCount = numCells,
-  m[k] = S*N,  n[k] = S*d_k,  k[k] = S*d_k,
-  A[k] = xCellValues_spin_cellk,   lda[k] = S*N,    strideA[k] = S*N * S*d_max
-  B[k] = H_cell_k,                 ldb[k] = S*d_k,  strideB[k] = (S*d_k)²
-  C[k] = yCellValues_spin_cellk,   ldc[k] = S*N,    strideC[k] = S*N * S*d_max
+  m[k] = N,      n[k] = S*d_k,  k[k] = S*d_k,
+  A[k] = xCell_k,   lda[k] = N,      (N × S*d_k — X^T in BLAS)
+  B[k] = H_cell_k,  ldb[k] = S*d_k,
+  C[k] = yCell_k,   ldc[k] = N,
   alpha=1, beta=0)
 ```
 
-FLOPs per cell k: 2 × S*N × (S*d_k)² = 8·N·d_k² (S=2)
+FLOPs per cell k: 2 × N × (S*d_k)² = 8·N·d_k² (S=2) — full H, no wasted FLOPs
 
-**Collinear path (`isBlockDiagonal = true`) — ONE `gemmStridedVarBatched` over S×cells:**
+**Collinear path — spatial-flat gather, ONE `gemmStridedVarBatched(S×numCells)`:**
 
-Spatial flat gather `S*N × d_k`. Spin blocks folded into batch with lda=S*N offset:
+Gather via `copyFieldToCellWiseData(MultiVectorProductSpaceBlocked, ...)` →
+`xCellValues_flat` BLAS `S*N × d_k` per cell.
 
 ```
-gemmStridedVarBatched(batchCount = S * numCells,  // batch index b = s*numCells + k
-  m[b] = N,    n[b] = d_k,  k[b] = d_k,
-  A[b] = xCellValues_flat_cellk + s*N,        lda[b] = S*N,
-  B[b] = H_cell_k + s*d_k*(S*d_k+1),          ldb[b] = S*d_k,
-  C[b] = yCellValues_flat_cellk + s*N,         ldc[b] = S*N,
+gemmStridedVarBatched(batchCount = S * numCells,   // b = s*numCells + k
+  m[b] = N,     n[b] = d_k,   k[b] = d_k,
+  A[b] = xCell_flat_k + s*N,         lda[b] = S*N,
+  B[b] = H_cell_k + s*d_k*(S*d_k+1), ldb[b] = S*d_k,
+  C[b] = yCell_flat_k + s*N,         ldc[b] = S*N,
   alpha=1, beta=0)
 ```
 
-FLOPs per cell k: 2 × S × N × d_k² = 2·N·d_k² (S=2) — no wasted FLOPs
+FLOPs per cell k: 2 × S × N × d_k² = 4·N·d_k² (S=2) — diagonal H blocks only, no wasted FLOPs
 
 `KohnShamOperatorContextFE::apply` sets `isBlockDiagonal = (spinMode == Collinear)`.
 
@@ -529,34 +569,36 @@ rows via pointer offset `+ s''*N` and lda=`S*N` — a valid strided BLAS submatr
 access, no copy required.
 
 ```
-1. copyFieldToCellWiseData(x, numVecs=S*N)
-       → xCellValues_flat  (S*N × d_k)          [one global gather; no change to kernel]
+1. copyFieldToCellWiseData(X_blocked, cellLocalIds, totalCellDofs, xCellValues_flat)
+       X_blocked = MultiVectorProductSpaceBlocked overload
+       → xCellValues_flat  BLAS S*N × d_k          [spatial-flat; works for both collinear and non-collinear non-local step]
 
 2. applyCconjtransOnX(cellRange, xCellValues_flat)
-       → accumulates d_CX  (S*N × numProj)       [no change: numVecs=S*N, C is spatial]
+       → accumulates d_CX  (S*N × numProj)          [no change: C is spatial, S*N cols treated independently]
 
    [loop over cell blocks complete]
 
-3. applyAllReduceOnCconjtransX()                 [no change]
-4. applyVOnCconjtransX()                         [no change for non-SOC: V diagonal]
+3. applyAllReduceOnCconjtransX()                    [no change]
+4. applyVOnCconjtransX()                            [no change for non-SOC: V diagonal]
 
    [second cell loop]
 
 5. H_cell GEMM — same two paths as in computeAxCellWise (§5):
 
-   Non-collinear: spin-aware gather (additional kernel, separate from step 1)
-     → xCellValues_spin (S*N × S*d_k), then ONE gemmStridedVarBatched over numCells
-     m=S*N, n=S*d_k, k=S*d_k per cell; alpha=1, beta=0
+   Non-collinear: additional spin-aware gather (separate from step 1)
+     copyFieldToCellWiseData(X_ps, cellLocalIds, totalCellDofs, xCellValues_spin)
+       X_ps = MultiVectorProductSpace overload → BLAS N × S*d_k per cell
+     ONE gemmStridedVarBatched(numCells); m=N, n=S*d_k, k=S*d_k; alpha=1, beta=0
 
    Collinear: reuse xCellValues_flat from step 1 (lda=S*N offset per spin block)
-     ONE gemmStridedVarBatched over S×numCells; m=N, n=d_k, k=d_k; beta=0
+     ONE gemmStridedVarBatched(S×numCells); m=N, n=d_k, k=d_k; beta=0
      No extra gather needed
 
 6. applyCOnVCconjtransX(cellRange, yCellValues_flat)
-       → adds C*V*d_CX to yCellValues_flat       [no change: numVecs=S*N]
+       → adds C*V*d_CX to yCellValues_flat          [no change: numVecs=S*N]
 
-7. addCellWiseDataToFieldData(yCellValues_flat, numVecs=S*N, Y)
-       [no change to kernel]
+7. addCellWiseDataToFieldData(X_blocked, yCellValues_flat, cellLocalIds, totalCellDofs, Y)
+       MultiVectorProductSpaceBlocked overload (spatial-flat scatter)
 ```
 
 ### Why `AtomCenterNonLocalOpContextFE` requires zero changes (non-SOC)
@@ -885,8 +927,9 @@ Goal: no intermediate contiguous copy of a spin-s block; pointer arithmetic + ex
 | **`ChebyshevFilter` scratch** | No | `eigenVectorBatchSize=S*N` → batch IS the full spin-coupled multivector; `stridedBlockCopy` copies all S*N columns in one shot; H applied via `computeAxCellWise` with `gemmStridedBatched` (collinear) or full GEMM (non-collinear) — no spin-block extraction |
 | **`computeAxCellWise` collinear** | No | `gemmStridedBatched` reads X_s via `strideA=d_k` — pointer arithmetic within the cell buffer |
 | **`computeAxCellWise` non-collinear** | No | Single GEMM on full N×(S·d) cell buffer |
-| **Cell gather (`vectorToCell`)** | Necessary layout transform | M×S×N → N×(S·d); different axis order, not avoidable, done by gather kernel |
-| **Cell scatter (`cellToVector`)** | Necessary layout transform | N×(S·d) → M×S×N; mirrors gather |
+| **Cell gather (`vectorToCell`) collinear** | Necessary layout transform | M×S×N → S*N×d_k (BLAS); spatial-flat, `copyFieldToCellWiseData(Blocked)` |
+| **Cell gather (`vectorToCell`) non-collinear** | Necessary layout transform | M×S×N → N×S*d_k (BLAS); spin-aware, `copyFieldToCellWiseData(ProductSpace)`, virtualId=spatialId*S+s inline |
+| **Cell scatter (`cellToVector`)** | Necessary layout transform | Mirrors gather; typed `addCellWiseDataToFieldData` overload |
 | **`getLocal()` spin-independent (KineticFE etc.)** | No intermediate | `dofs×dofs` result placed into diagonal block via strided block-copy: `dst_ptr = H_cell + s*dofs*(S*dofs+1)`, `ldb=S*dofs` |
 | **`getLocal()` XC non-collinear** | No intermediate | Each `dofs×dofs` block placed at `H_cell + s_in*dofs*(S*dofs) + s_out*dofs`, `ldb=S*dofs` |
 | **`distributeParentToChild/Child`** | No | Takes `MultiVector&`; blockSize=S*N; flat buffer — no spin-block extraction |
@@ -966,10 +1009,10 @@ No spin logic, no explicit ELPA calls, no `MultiVectorOps` calls in `KohnShamEig
 | MultiVector type | `MultiVectorProductSpace` (S=1) | `MultiVectorProductSpaceBlocked` (S=2) | `MultiVectorProductSpace` (S=2) |
 | H buffer shape | `numCells × dofs²` | `numCells × (S·dofs)²` (off-diag zero) | `numCells × (S·dofs)²` (full) |
 | `computeCellWiseMatrices` calls | 1 | S | S² |
-| Cell gather layout | `N × dofs` | `N × (S·dofs)` | `N × (S·dofs)` |
-| Cell gather format | `N × d_k` (existing) | `S*N × d_k` spatial flat | `S*N × S*d_k` spin-aware |
+| Cell gather overload | `copyFieldToCellWiseData(MultiVector)` | `copyFieldToCellWiseData(MultiVectorProductSpaceBlocked)` | `copyFieldToCellWiseData(MultiVectorProductSpace)` |
+| Cell gather format (BLAS) | `N × d_k` | `S*N × d_k` (spatial-flat) | `N × S*d_k` (spin-aware, virtual DOF `i*S+s`) |
 | Cell GEMM | 1 `gemmStridedVarBatched` (numCells) | 1 `gemmStridedVarBatched` (S×numCells, diag blocks, lda=S*N offset) | 1 `gemmStridedVarBatched` (numCells, full S*d_k×S*d_k H) |
-| FLOPs per cell (S=2) | `N·dofs²` | `2·N·dofs²` | `4·N·dofs²` |
+| FLOPs per cell (S=2) | `N·dofs²` | `2·N·dofs²` (diag blocks only) | `4·N·dofs²` (full H) |
 | `isBlockDiagonal` flag | — | `true` | `false` |
 | `interpolate` | unchanged | unchanged (m=Nflattened) | unchanged (m=Nflattened) |
 | ELPA calls per SCF | 1 | S (loop) | 1 |
@@ -1004,10 +1047,14 @@ src/basis/FEBasisOperations.h / .t.cpp
     into numCells×(S·dofs)² buffer at blockOffsets[k]; basis values gathered once)
   ← existing scalar overload unchanged
 
-src/basis/FECellWiseDataOperations.h / .cpp
-  ← one new product-space overload of computeAxCellWise
-  ← N×(S·dofs) gather/scatter kernels
-  ← isBlockDiagonal dispatch: S diagonal GEMMs (ptr arithmetic) vs 1 full GEMM
+src/basis/FECellWiseDataOperations.h / .cpp / DeviceKernels
+  ← raw pointer overloads of copyFieldToCellWiseData / addCellWiseDataToFieldData REMOVED
+  ← three typed overloads added: MultiVector (unchanged logic), MultiVectorProductSpaceBlocked
+    (spatial-flat, numComponents=S*N), MultiVectorProductSpace (spin-aware, numComponents=N,
+    virtualId=spatialId*S+s computed inline — no spinAwareCellLocalIds array)
+  ← computeAxCellWise: isBlockDiagonal dispatch — S×numCells batched GEMM (collinear,
+    BLAS S*N×d_k X, lda offset into diag H blocks) vs numCells batched GEMM (non-collinear,
+    BLAS N×S*d_k X, full H)
 
 src/ksdft/KohnShamOperatorContextFE.h / .t.cpp
   ← SpinMode enum
