@@ -4,9 +4,35 @@
 
 ## 0. Memory Layout Reference
 
-All layouts below use **row-major** (C order). Indices are listed slowest → fastest.
-`S` = numSpaces, `N` = numOrbitals, `M` = local DOFs, `Q` = quad points per cell,
-`C` = numCells, `d` = dofs per cell.
+### Symbol glossary
+
+All index lists are written **slowest → fastest**.
+Multi-cell global arrays use **C row-major**. Hamiltonian blocks within a cell use **col-major** (BLAS convention).
+
+| Symbol | Meaning | Range |
+|---|---|---|
+| `M` | total local DOF count on this MPI rank | ≥ 1 |
+| `S` | numSpaces = number of spin channels | 1 (unpolarized) or 2 (collinear / non-collinear) |
+| `N` | numOrbitals = numVectorsPerSpace | ≥ 1 |
+| `C` | numCells | ≥ 1 |
+| `d`, `d_k` | number of basis DOFs in cell k; written `d` when uniform | ≥ 1 |
+| `Q` | quadrature points per cell | ≥ 1 |
+| `K` | number of XC potential components (1, S, or S²) | 1, 2, or 4 |
+| `dim` | spatial dimension | 3 |
+| `i` | **global context:** local DOF index on this rank | 0..M-1 |
+| `i`, `j` | **per-cell context:** row and column DOF index within cell | 0..d-1 |
+| `s`, `s_in`, `s_out` | spin index | 0..S-1 |
+| `n` | orbital index | 0..N-1 |
+| `k` | **§0.1–§0.6, §5–§12:** cell index | 0..C-1 |
+| `k` | **§4a–§4b:** XC component index | 0..K-1 |
+| `c` | **§4a–§4b:** cell index | 0..C-1 |
+| `p` | spatial DOF index within cell (gather loops) | 0..d-1 |
+| `p_v` | virtual DOF index within cell = `p·S + s` (non-collinear) | 0..S·d-1 |
+| `q` | quadrature point index within cell | 0..Q-1 |
+| `row`, `col` | row / column of the (S·d)×(S·d) Hamiltonian matrix | 0..S·d-1 |
+| `α` | Cartesian spatial component | 0..dim-1 |
+
+**Symbol scoping note:** `i` and `j` denote cell-local DOF indices (0..d-1) in all per-cell formulas (§0.3 H_cell, §4a block copies). In global eigenvector formulas (§0.1, §0.2) `i` is the rank-local DOF index (0..M-1). The context (per-cell vs. global) disambiguates the range unambiguously.
 
 ---
 
@@ -40,6 +66,30 @@ Unpolarized  (MultiVectorProductSpace, S=1):
   Same ProductSpace overload as non-collinear; S=1 degenerates:
   virtualId=spatialId*1+0=spatialId, BLAS N × d_k — identical to old plain-MultiVector path
 ```
+
+### xCell storage — bracket notation (slowest → fastest)
+
+Physical storage per cell is identical for all three modes:
+
+```
+xCell (per cell):  [dof (d_k)]  [spin (S)]  [orbital (N)]
+```
+
+The BLAS k-dim (contracting index) boundary differs by mode:
+
+| Mode | BLAS k-dim (contracting) | BLAS m-dim | lda |
+|---|---|---|---|
+| Collinear | `[dof]` per spin-s diagonal block | `[orbital (N)]` | `S*N` |
+| Non-collinear | `[dof][spin]` (virtual DOF `i*S+s`) | `[orbital (N)]` | `N` |
+| Unpolarized | `[dof]` | `[orbital (N)]` | `N` |
+
+**Why non-collinear contracts over spin:**
+Non-collinear H has nonzero off-diagonal spin blocks (`H_{01}`, `H_{10}` ≠ 0). The output at spin `s_out` requires:
+```
+(Hψ)_{s_out,n} = Σ_{s_in} Σ_i  H_{(j,s_out),(i,s_in)}  ψ_{i,s_in,n}
+```
+Both spatial DOFs and spin channels must be contracted simultaneously.
+Collinear is the special case: `H_{01} = H_{10} = 0`, spins decouple, one GEMM per diagonal block with no cross-spin contraction.
 
 ---
 
@@ -78,11 +128,14 @@ numCells × (S·d)²      row-major
 Within one cell, the `(S·d) × (S·d)` block matrix is laid out as:
 
 ```
-[ H_{00}  H_{01} ]     H_{s_in, s_out} occupies rows [s_in*d : (s_in+1)*d],
-[ H_{10}  H_{11} ]                                    cols [s_out*d : (s_out+1)*d]
+[ H_{00}  H_{01} ]     Collinear (spin-blocked) only: H_{s_in, s_out} occupies
+[ H_{10}  H_{11} ]     rows [s_in*d : (s_in+1)*d], cols [s_out*d : (s_out+1)*d].
+                        Non-collinear uses DOF-outer ordering — spin blocks are
+                        non-contiguous (see H_cell bracket notation below).
 
-Flat offset of element (r, c) within cell k:
-  k*(S*d)^2 + r*(S*d) + c
+Flat offset of element (row, col) within cell k (col-major within cell):
+  k*(S*d)^2 + col*(S*d) + row
+  where  row, col ∈ 0..S·d-1
 
 Leading dimension (lda/ldb) for BLAS calls: S*d   (shared for all three matrices X, H, Y)
 ```
@@ -102,6 +155,35 @@ The spin-spin-outer layout would give flat offset `k*S²*d² + s_in*S*d² + s_ou
 which is **not** a contiguous `(S·d)×(S·d)` matrix. The single non-collinear GEMM would
 require a copy or a complex strided call. The `numCells × (S·d)²` layout avoids this —
 both the full GEMM and the diagonal sub-GEMMs operate with the same `lda = S*d`.
+
+### H_cell bracket notation (col-major within cell, slowest → fastest)
+
+Two distinct inner orderings, one per spin mode:
+
+```
+Collinear (spin-blocked):
+  H_cell:  [cell]  [col_spin (S)]  [col_dof (d)]  [row_spin (S)]  [row_dof (d)]
+  flat = (s_out·d + j)·(S·d) + s_in·d + i
+  diagonal block s:  ptr = H_cell + s·d·(S·d + 1),  lda = S·d
+
+Non-collinear (DOF-outer):
+  H_cell:  [cell]  [col_dof (d)]  [col_spin (S)]  [row_dof (d)]  [row_spin (S)]
+  flat = (j·S + s_out)·(S·d) + i·S + s_in
+
+Unpolarized (S=1):
+  H_cell:  [cell]  [col_dof (d)]  [row_dof (d)]
+  flat = j·d + i
+```
+
+**xCell col ↔ H_cell row — must match for GEMM correctness:**
+
+| Mode | xCell k-dim (col) | H_cell row index | Match |
+|---|---|---|---|
+| Collinear | `[dof]` within spin-s block | `s_in·d + i` = spin fixed, then dof | ✓ |
+| Non-collinear | `[dof][spin]` DOF-outer: `i·S+s_in` | `i·S + s_in` = dof outer, spin inner | ✓ |
+| Unpolarized | `[dof]` | `[dof]` | ✓ |
+
+The two inner layouts are not interchangeable — each is forced by its gather's virtual DOF ordering and cannot be unified.
 
 ---
 
@@ -177,6 +259,116 @@ numCells × Q × 3
 
 ---
 
+### 0.7 Unified per-mode layout: multiVector → xCell → H_cell → yCell
+
+Per cell k with `d = d_k`; `p` = spatial DOF index within cell (0..d-1).
+All BLAS GEMMs below are `H · x → y` where H is presented col-major, x/y are presented
+as col-major (C row-major viewed transposed). lda = leading dimension (column stride).
+
+---
+
+**Collinear  (S=2, `MultiVectorProductSpaceBlocked`)**
+
+```
+multiVector  (global, C row-major):
+  layout:  [DOF (M)]  [spin (S)]  [orbital (N)]
+  flat:    i·S·N + s·N + n        i ∈ 0..M-1
+
+xCell  (per cell, C row-major):
+  layout:  [spatial DOF (d)]  [spin (S)]  [orbital (N)]
+  flat:    p·S·N + s·N + n        p ∈ 0..d-1
+  BLAS view (transposed):  [spin-orbital (S·N)] × [spatial DOF (d)]
+  spin-s block:  ptr = xCell + s·N,  lda = S·N   (no copy — valid BLAS strided submatrix)
+
+H_cell  (per cell, col-major, lda = S·d):
+  layout:  [col_spin (S)]  [col_dof (d)]  [row_spin (S)]  [row_dof (d)]
+  flat:    (s_out·d + j)·(S·d) + s_in·d + i        i,j ∈ 0..d-1
+  diagonal block s:  ptr_s = H_cell + s·d·(S·d+1)
+
+GEMM  (batchCount = S×C, one per spin-s block per cell):
+  H_s · xCell_s  →  yCell_s
+  (d × d) · (d × N) = (d × N)
+  contracts over:  [col DOF (d)] of H = [spatial DOF (d)] of xCell_s  ✓
+  (off-diagonal blocks H_{s_in≠s_out} = 0; only diagonal blocks used)
+
+yCell  (per cell, C row-major):
+  layout:  [spatial DOF (d)]  [spin (S)]  [orbital (N)]    ← identical to xCell
+  spin-s block:  ptr = yCell + s·N,  lda = S·N
+```
+
+---
+
+**Non-collinear  (S=2, `MultiVectorProductSpace`)**
+
+```
+multiVector  (global, C row-major):
+  layout:  [DOF (M)]  [spin (S)]  [orbital (N)]
+  flat:    i·S·N + s·N + n        (identical to collinear)
+
+xCell  (per cell, C row-major):
+  virtualId = spatialId·S + s  →  DOF-outer within cell: [spatial DOF (d)]  [spin (S)]
+  layout:  [spatial DOF (d)]  [spin (S)]  [orbital (N)]
+  flat:    (p·S + s)·N + n        p ∈ 0..d-1
+  BLAS view (transposed):  [orbital (N)] × [virtual DOF (S·d)]
+  lda = N
+
+H_cell  (per cell, col-major, lda = S·d):
+  layout:  [col_dof (d)]  [col_spin (S)]  [row_dof (d)]  [row_spin (S)]
+  flat:    (j·S + s_out)·(S·d) + i·S + s_in        i,j ∈ 0..d-1
+
+GEMM  (batchCount = C, one per cell):
+  H · xCell  →  yCell
+  (S·d × S·d) · (S·d × N) = (S·d × N)
+  contracts over:  [col virtual DOF (S·d)] of H = [virtual DOF (S·d)] of xCell  ✓
+  (off-diagonal H blocks H_{s_in,s_out≠s_in} ≠ 0; spin channels must be contracted together)
+
+yCell  (per cell, C row-major):
+  layout:  [spatial DOF (d)]  [spin (S)]  [orbital (N)]    ← identical to xCell
+  lda = N
+```
+
+---
+
+**Unpolarized  (S=1, `MultiVectorProductSpace`)**
+
+```
+multiVector  (global, C row-major):
+  layout:  [DOF (M)]  [orbital (N)]          (S=1 collapses spin axis)
+  flat:    i·N + n        i ∈ 0..M-1
+
+xCell  (per cell, C row-major):
+  S=1 → virtualId = spatialId·1 + 0 = spatialId  (degenerates to spatial gather)
+  layout:  [spatial DOF (d)]  [orbital (N)]
+  flat:    p·N + n        p ∈ 0..d-1
+  BLAS view (transposed):  [orbital (N)] × [spatial DOF (d)]
+  lda = N
+
+H_cell  (per cell, col-major, lda = d):
+  layout:  [col_dof (d)]  [row_dof (d)]      (no spin blocks; S=1 → (S·d)²=d²)
+  flat:    j·d + i        i,j ∈ 0..d-1
+
+GEMM  (batchCount = C, one per cell):
+  H · xCell  →  yCell
+  (d × d) · (d × N) = (d × N)
+  contracts over:  [col DOF (d)] = [spatial DOF (d)]  ✓
+
+yCell  (per cell, C row-major):
+  layout:  [spatial DOF (d)]  [orbital (N)]    ← identical to xCell
+  lda = N
+```
+
+---
+
+**Contraction alignment — xCell column ↔ H_cell row (must match for GEMM correctness):**
+
+| Mode | xCell BLAS k-dim (columns of x) | H_cell row index | Aligned? |
+|---|---|---|---|
+| Collinear | `p` within spin-s block (0..d-1) | `s_in·d + i`, spin fixed → `i` ∈ 0..d-1 | ✓ |
+| Non-collinear | `p·S+s` (virtual DOF, 0..S·d-1) | `i·S+s_in` (DOF-outer, 0..S·d-1) | ✓ |
+| Unpolarized | `p` (0..d-1) | `i` (0..d-1) | ✓ |
+
+---
+
 ## 1. Goals and Constraints
 
 Enable two storage patterns with **minimal forking**.
@@ -185,9 +377,11 @@ Enable two storage patterns with **minimal forking**.
 - `ChebyshevFilteredEigenSolver` / `ChebyshevFilter` — internal batching logic untouched;
   correctness for spin is ensured by `KohnShamEigenSolver` passing `eigenVectorBatchSize=S*N`
 - `FEBasisOperations::interpolate`
-- `FEBasisOperations::computeCellWiseMatrices` — unchanged; `QuadratureValuesContainer` already
-  carries `numComponents` (K), so passing a K-component V_xc QVC naturally produces K `dofs×dofs`
+- `FEBasisOperations::computeFEMatrices` — **API/signature unchanged**; `QuadratureValuesContainer`
+  already carries `numComponents` (K), so passing a K-component V_xc QVC naturally produces K `dofs×dofs`
   matrices in one call (basis values computed once). No new overload needed.
+  **Implementation extended**: K>1 throw removed; output resized to `K × basisOverlapSize`; K loop
+  added inside the cell block loop (see §4a / Phase 11).
 
 **Modified (minimal changes only, existing logic untouched):**
 - `LanczosExtremeEigenSolver` — `d_initialGuess` and constructor/`reinit` parameter changed
@@ -349,8 +543,9 @@ Both `MultiVectorProductSpace` and `MultiVectorProductSpaceBlocked` share:
 ```
 numCells × (S·dofs)²
 ```
-Layout within one cell: `(S·dofs) × (S·dofs)` row-major, block-indexed as
-`H_cell[s_in * dofs : (s_in+1)*dofs,  s_out * dofs : (s_out+1)*dofs]`.
+Layout within one cell: `(S·dofs) × (S·dofs)` col-major (BLAS convention), block-indexed as
+`H_cell[s_in * dofs : (s_in+1)*dofs,  s_out * dofs : (s_out+1)*dofs]`
+(collinear spin-blocked only; non-collinear uses DOF-outer ordering — see §0.3 bracket notation).
 
 **Cell gather — format differs by spin mode (see §5 and §0.1):**
 ```
@@ -377,17 +572,17 @@ stores `d_spinMode` for the if/else dispatch in `computeAxCellWise` (collinear v
 
 **What each component does internally in `getLocal()`:**
 
-| Component | Spin structure | `computeCellWiseMatrices` (one call, K outputs) | Post-processing in `getLocal()` | Note |
+| Component | Spin structure | `computeFEMatrices` (one call, K outputs) | Post-processing in `getLocal()` | Note |
 |---|---|---|---|---|
 | `KineticFE`, `ElectrostaticLocalFE` | No spin index — same potential for all s | K=1 → 1 `dofs×dofs` matrix (same for all s) | Copy that **same** matrix into each of the S diagonal blocks of `(S·dofs)²`; off-diagonal zero | 1 result → S copies |
 | `ExchangeCorrelationFE` (Collinear) | K=2 V_xc components (V_xc^↑ ≠ V_xc^↓) | K=2 → 2 **different** `dofs×dofs` matrices | 2 strided block-copies into diagonal blocks (0,0) and (1,1) of `(S·dofs)²`; off-diagonal zero | 2 distinct results |
-| `ExchangeCorrelationFE` (NonCollinear) | K=4 V_xc components (V_xc^↑↑, V_xc^↑↓, V_xc^↓↑, V_xc^↓↓ all different) | K=4 → 4 **different** `dofs×dofs` matrices | 4 strided block-copies into all four blocks at `(s_in·dofs, s_out·dofs)` offsets | 4 distinct results |
+| `ExchangeCorrelationFE` (NonCollinear) | K=4 V_xc components (V_xc^↑↑, V_xc^↑↓, V_xc^↓↑, V_xc^↓↓ all different) | K=4 → 4 **different** `dofs×dofs` matrices | 4 DOF-outer element scatters into all four blocks; element (i,j) of block k=(s_in,s_out) placed at `(j·S+s_out, i·S+s_in)` in the (S·dofs)² matrix (stride S; see §4b) | 4 distinct results |
 | Any component (Unpolarized, S=1) | S=1, `(S·dofs)²=dofs²` | K=1 → 1 `dofs×dofs` matrix | No block-copy needed — buffer IS the H cell matrix | degenerate |
 
-### `computeCellWiseMatrices` — unchanged; K encoded in QVC numComponents
+### `computeFEMatrices` — unchanged; K encoded in QVC numComponents
 
 `QuadratureValuesContainer` already carries `numComponents = K`. The existing
-`computeCellWiseMatrices` interface is unchanged — `getLocal()` passes the K-component
+`computeFEMatrices` interface is unchanged — `getLocal()` passes the K-component
 V_xc QVC directly and receives K `dofs×dofs` matrices (one per component), with basis
 values computed once internally. No new overload needed.
 
@@ -408,9 +603,288 @@ NonCollinear (K=4):
   output:       numCells × 4 × dofs²  → block-copied to all four blocks of (S·dofs)²
 ```
 
-Each component's `getLocal()` calls `computeCellWiseMatrices` once with the K-component
-QVC, then does K strided block-copies into the `(S·dofs)²` H buffer at the appropriate
-`(s_in·dofs, s_out·dofs)` offsets. Spin-block assembly lives entirely in `getLocal()`.
+Each component's `getLocal()` calls `computeFEMatrices` once with the K-component
+QVC, then does K block-copies (or element scatters) into the `(S·dofs)²` H buffer:
+- **Collinear**: lda-change copy to diagonal block `(k,k)` at `(k·dofs, k·dofs)` offset.
+- **Non-collinear**: element scatter (stride S) to DOF-outer block `(s_in, s_out)` at top-left offset `(s_in, s_out)` (not `(s_in·dofs, s_out·dofs)`; see §4a / §4b for exact formulas).
+Spin-block assembly lives entirely in `getLocal()`.
+
+---
+
+## 4a. ExchangeCorrelationFE — `computeFEMatrices` Extension and `getLocal()`
+
+### Why existing `computeFEMatrices` fails for K > 1
+
+Two hard blockers in the current implementation:
+
+**Hard throw for K > 1** (`BasisWeakFormKernelWithField`, `FEBasisOperations.t.cpp`):
+```cpp
+utils::throwException(
+  f.getNumberComponents() == 1,
+  "quadValuesContainer f in BasisWeakFormKernelWithField"
+  " can be only a scalar field in real space with 1 component.");
+```
+Removed when the function is extended to handle K > 1.
+
+**Output layout mismatch:** existing function resizes `cellWiseFEData` to `Σdofs_k²` (one `d×d`
+per cell). For collinear S=2, `getLocal()` must return `Σ(S·d_k)²` — a `(S·d)×(S·d)` per cell.
+A block copy is always required after `computeFEMatrices`.
+
+### K > 1 extension — no new overload
+
+The existing function is modified in place:
+
+- Throw for K > 1 removed.
+- `cellWiseFEData` resized to `K × basisOverlapSize`.
+- K loop placed **inside** the cell block loop — `getBasisDataInCellRange` called once per block,
+  reused for all K components.
+- Basis layer remains spin-agnostic: K is a generic component count.
+
+**Output storage: `[K][cell][d²]`** (K slowest, element fastest within cell)
+
+```
+flat offset for component k, cell c, col-major element (i,j):
+  k * basisOverlapSize + cellOffset_c + j*d_c + i
+
+where  basisOverlapSize = Σ_c d_c²
+       cellOffset_c     = Σ_{c'<c} d_{c'}²
+```
+
+**K values and k → (s_in, s_out) mapping:**
+
+| Spin mode | K | s_in | s_out |
+|---|---|---|---|
+| Unpolarized | 1 | 0 | 0 |
+| Collinear | S=2 | `k` | `k` (diagonal only; use `s_in=k, s_out=k` directly) |
+| Non-collinear | S²=4 | `k/S` | `k%S` |
+
+**Internal structure (K loop inside cell block loop):**
+
+```
+K = f.getNumberComponents()
+cellWiseFEData.resize(K * basisOverlapSize, 0)
+
+// Build fxJxW for all K components (one device kernel):
+// fxJxW[k * numCumulativeQuadCells + q] = f(q, k) * JxW[q]
+// f.data() layout: [quad][K], flat index q*K + k
+buildAllComponentFxJxW(f, jxwStorage, K, fxJxW)
+
+cell block loop:
+  getBasisDataInCellRange(cellStartId, cellEndId, d_basisDataInCellRange)  // ONCE per block
+
+  for k = 0..K-1:
+    scaleStridedVarBatched(
+      m=1, n=d, k=Q,
+      A = fxJxW.data() + k*numCumulativeQuadCells + quadCellsInBlockOffset,
+      B = d_basisDataInCellRange,
+      C = d_fxJxWxNBlock)
+
+    gemmStridedVarBatched(
+      transA='N', transB='C', m=d, n=d, k=Q,  lda=ldb=ldc=d,
+      A = d_fxJxWxNBlock,
+      B = d_basisDataInCellRange,
+      C = cellWiseFEData.begin() + k*basisOverlapSize + NifNjStartOffset)
+
+  NifNjStartOffset        += numCumulativeDofsxDofsCellsInBlock
+  quadCellsInBlockOffset  += numCumulativeQuadCellsInBlock
+end cell block loop
+```
+
+`d_fxJxWxNBlock` is reused for each k — same size as current. K=1 degenerates exactly to the
+existing path.
+
+### GGA with K > 1 — no dim loop
+
+Matrix element for GGA component k:
+```
+M_k[i,j] = Σ_{alpha} Σ_q  f_{k,alpha}(q)·JxW(q)·N_i(q)·∂N_j/∂x_alpha(q)
+```
+
+`d_derExcWithSigmaTimesGradRhoQuadMemspace`: K*dim components, layout `[quad][K][dim]`.
+
+Inside the K loop, two parameter changes relative to LDA:
+
+| | LDA | GGA |
+|---|---|---|
+| fxJxW size per component | Q | Q·dim |
+| `scaleStridedVarBatched` m | 1 | dim |
+| `d_fxJxWxNBlock` per cell | d×Q | d×(Q·dim) |
+| `gemmStridedVarBatched` k | Q | Q·dim |
+| GEMM B | basisData | gradBasis |
+| Output per (k, cell) | d×d | d×d (same) |
+
+Both A and B have identical column ordering `q*dim + alpha`, so the double contraction over
+(q, alpha) is correct with a single GEMM per (k, cell block). No dim loop needed.
+
+### Block copy in `getLocal()`: `[K][cell][d²]` → `[cell][(S·d)²]`
+
+**Source:** component k, cell c — plain col-major `d×d` at `k*basisOverlapSize + cellOffset_c`.
+
+**Target:** col-major `(S·d)×(S·d)` per cell, `ldb = S·d`. Two formulas by spin mode:
+
+**Collinear — spin-blocked H (k → diagonal block (k, k)):**
+
+Pure lda-change; src and dst both contiguous within each column copy.
+
+For each cell c, column j = 0..d-1:
+```
+src:  cellWiseFEData[k*basisOverlapSize + cellSrcOffset + j*d]   (d contiguous)
+dst:  cellWiseStorage[cellDstOffset + (k*d+j)*(S*d) + k*d]       (d contiguous)
+length: d,  lda_src = d,  lda_dst = S*d
+```
+
+**Non-collinear — DOF-outer H (k → block (s_in=k/S, s_out=k%S)):**
+
+Element scatter; stride S in dst (50% GPU write coalescing for S=2).
+
+For each cell c, column j = 0..d-1, row i = 0..d-1:
+```
+src:  cellWiseFEData[k*basisOverlapSize + cellSrcOffset + j*d + i]      (sequential)
+dst:  cellWiseStorage[cellDstOffset + (j*S+s_out)*(S*d) + i*S+s_in]    (stride S)
+```
+
+Source reads are sequential for both modes. Destination write coalescing:
+
+| Spin mode | Dst stride within column | GPU coalescing |
+|---|---|---|
+| Collinear | stride 1 (d consecutive) | fully coalesced |
+| Non-collinear | stride S=2 | 50% coalesced |
+
+Copy cost is negligible relative to the GEMM (ratio ≈ Q = 1728× cheaper).
+
+Off-diagonal blocks for collinear are covered by zero-init of `cellWiseStorage` on entry.
+
+### `getLocal()` — one `computeFEMatrices` call, K `copyIntoBlock` calls
+
+```cpp
+void getLocal(Storage &cellWiseStorage) const
+{
+  const size_type K = d_xcPotentialQuadMemspace->getNumberComponents();
+  const size_type S = d_S;
+
+  cellWiseStorage.resize(hSize, ValueType(0));   // zero-init covers collinear off-diag blocks
+
+  // single call: basis fetched once per cell block, K GEMMs inside
+  // output layout: [K][cell][d²]
+  d_feBasisOp->computeFEMatrices(
+    LinearLocalOp::IDENTITY, VectorMathOp::MULT,
+    VectorMathOp::MULT,      LinearLocalOp::IDENTITY,
+    *d_xcPotentialQuadMemspace,   // K-component QVC
+    d_xcCellWiseTemp,             // Storage member, K × Σdofs²
+    *d_linAlgOpContext);
+
+  // K block-copies: [K][cell][d²] → [cell][(S·d)²]
+  for (size_type k = 0; k < K; ++k)
+    {
+      if (K == S) {
+        // collinear: component k → diagonal block (k,k); spin-blocked H; lda-change copy
+        copyIntoBlockSpinBlocked(d_xcCellWiseTemp, k,
+                                 cellWiseStorage, /*s=*/k, S,
+                                 d_numCellDofs, *d_linAlgOpContext);
+      } else {
+        // non-collinear: component k → block (s_in=k/S, s_out=k%S); DOF-outer H; element scatter
+        const size_type s_in  = k / S;
+        const size_type s_out = k % S;
+        copyIntoBlockDOFOuter(d_xcCellWiseTemp, k,
+                              cellWiseStorage, s_in, s_out, S,
+                              d_numCellDofs, *d_linAlgOpContext);
+      }
+    }
+}
+```
+
+Unpolarized (K=S=1): the `K==S` branch fires with `s=0`. `copyIntoBlockSpinBlocked` places the
+single `d×d` block at diagonal (0,0) — no actual copy since H cell IS the `d×d` buffer (S=1).
+
+Spin logic lives only in `getLocal()`. `computeFEMatrices` is spin-agnostic throughout.
+
+---
+
+## 4b. `getLocal()` — Memory layout before and after `copyIntoBlock`
+
+In §4a notation: `c` = cell index (0..C-1), `k` = XC component index (0..K-1),
+`i`, `j` = cell-local DOF indices (0..d-1, where `d = d_c`).
+
+### Before copyIntoBlock — `d_xcCellWiseTemp`
+
+```
+d_xcCellWiseTemp:  [component (K)]  [all cells]  [d²]
+  total size:  K × basisOverlapSize   elements
+  basisOverlapSize = Σ_{c=0}^{C-1} d_c²
+  cellOffset_c     = Σ_{c'=0}^{c-1} d_{c'}²   (cumulative dofs² before cell c)
+
+Per component k, per cell c:  col-major d_c × d_c block
+  element (row i, col j):
+    flat = k·basisOverlapSize + cellOffset_c + j·d_c + i
+    i,j ∈ 0..d_c-1
+```
+
+This is the raw output of `computeFEMatrices` — K independent col-major `d×d` matrices
+stacked component-first, then cell-interleaved within each component's slice.
+
+### After copyIntoBlock — `cellWiseStorage`
+
+```
+cellWiseStorage:  [all cells]  [(S·d)²]
+  total size:  C × (S·d)²   elements   (d uniform for clarity)
+  cellDstOffset_c = c·(S·d)²   (each cell occupies exactly (S·d)² elements)
+
+Per cell c:  col-major (S·d) × (S·d) block
+  element (row, col):
+    flat = cellDstOffset_c + col·(S·d) + row
+    row, col ∈ 0..S·d-1
+```
+
+### Collinear (K=S=2) — `copyIntoBlockSpinBlocked`, component k → diagonal block (k,k)
+
+Pure lda-change: src columns are length-d; dst columns are length-S·d but only d entries
+written (the spin-k sub-column). No element reordering. Full GPU write coalescing.
+
+```
+For cell c, column j ∈ 0..d-1:  (copy d contiguous elements)
+
+  src start:  d_xcCellWiseTemp + k·basisOverlapSize + cellOffset_c + j·d_c
+              (element (row=0, col=j) of component k, cell c)
+
+  dst start:  cellWiseStorage + cellDstOffset_c + (k·d+j)·(S·d) + k·d
+              (row k·d, col k·d+j of the (S·d)×(S·d) block — top-left of diagonal block k)
+
+  copy length:  d   (rows i=0..d-1 of column j, block-k row offset = k·d)
+  src lda = d,  dst lda = S·d
+```
+
+Off-diagonal blocks (row spin ≠ col spin) remain zero from `cellWiseStorage` zero-init.
+
+### Non-collinear (K=S²=4) — `copyIntoBlockDOFOuter`, component k → block (s_in=k/S, s_out=k%S)
+
+Element scatter: each source element maps to a non-adjacent destination (stride S in dst).
+50% GPU write coalescing for S=2.
+
+```
+For cell c, column j ∈ 0..d-1, row i ∈ 0..d-1:  (one scalar write per element)
+
+  src:  d_xcCellWiseTemp + k·basisOverlapSize + cellOffset_c + j·d_c + i
+        (element (row i, col j) of component k, cell c)
+
+  dst:  cellWiseStorage + cellDstOffset_c + (j·S + s_out)·(S·d) + i·S + s_in
+        (col = j·S+s_out,  row = i·S+s_in  of the (S·d)×(S·d) DOF-outer block)
+
+  dst stride between consecutive i: S   (50% coalescing)
+```
+
+### Unpolarized (K=S=1) — `copyIntoBlockSpinBlocked` with k=0, s=0
+
+S=1 → (S·d)² = d²; `cellWiseStorage` has the same shape as the `d_xcCellWiseTemp` k=0 slice.
+`copyIntoBlockSpinBlocked` places the d×d block at (0,0) with lda_dst = 1·d = d —
+src and dst are byte-for-byte identical; the copy is a no-op or a plain memcpy.
+
+### Summary
+
+| Mode | K | `d_xcCellWiseTemp` shape | Copy kernel | `cellWiseStorage` inner layout | Write coalescing |
+|---|---|---|---|---|---|
+| Unpolarized | 1 | `[1][cell][d²]` | `SpinBlocked(k=0, s=0)` | col-major `d×d` (S=1) | 100% |
+| Collinear | 2 | `[2][cell][d²]` | `SpinBlocked(k→diag k)` | col-major `(S·d)²` spin-blocked | 100% |
+| Non-collinear | 4 | `[4][cell][d²]` | `DOFOuter(k→(k/S, k%S))` | col-major `(S·d)²` DOF-outer | 50% |
 
 ---
 
@@ -632,11 +1106,13 @@ treating all `S*N` orbital columns as independent. No `dynamic_cast`, no spin kn
 `QuadratureValuesContainer` allocated with `Nflattened = S*N` components at call site.
 Works identically for unpolarized, collinear, and non-collinear — **zero changes**.
 
-### 6.2 `computeCellWiseMatrices` — **unchanged** (see §4)
+### 6.2 `computeFEMatrices` — API unchanged, implementation extended (see §4 / §4a)
 
-No new overload. `QuadratureValuesContainer` already carries K components; passing a
+No new public overload. `QuadratureValuesContainer` already carries K components; passing a
 K-component V_xc QVC produces K `dofs×dofs` output matrices in one call. Each
 Hamiltonian component's `getLocal()` block-copies those K results into `(S·dofs)²`.
+**Implementation change**: K>1 throw removed; output resized to `K × basisOverlapSize`;
+K loop added inside cell block loop (Phase 11).
 
 ---
 
@@ -885,7 +1361,7 @@ Goal: no intermediate contiguous copy of a spin-s block; pointer arithmetic + ex
 | **Cell gather (`vectorToCell`) non-collinear + unpolarized** | Necessary layout transform | M×S×N → N×S*d_k (BLAS); spin-aware, `copyFieldToCellWiseData(ProductSpace)`, virtualId=spatialId*S+s inline; S=1 degenerates to existing spatial gather |
 | **Cell scatter (`cellToVector`)** | Necessary layout transform | Mirrors gather; typed `addCellWiseDataToFieldData` overload |
 | **`getLocal()` spin-independent (KineticFE etc.)** | No intermediate | `dofs×dofs` result placed into diagonal block via strided block-copy: `dst_ptr = H_cell + s*dofs*(S*dofs+1)`, `ldb=S*dofs` |
-| **`getLocal()` XC non-collinear** | No intermediate | Each `dofs×dofs` block placed at `H_cell + s_in*dofs*(S*dofs) + s_out*dofs`, `ldb=S*dofs` |
+| **`getLocal()` XC non-collinear** | No intermediate | DOF-outer element scatter (stride S): element (i,j) of source block → `H_cell + cellDstOffset + (j·S+s_out)·(S·dofs) + i·S+s_in`; top-left of block (s_in,s_out) at `H_cell + s_out·(S·dofs) + s_in` (no dofs factor — DOF-outer, not spin-blocked) |
 | **`distributeParentToChild/Child`** | No | Takes `MultiVector&`; blockSize=S*N; flat buffer — no spin-block extraction |
 | **`interpolate`** | No | Works on full Nflattened=S*N columns; each DOF's S*N values contiguous |
 | **`LanczosExtremeEigenSolver`** | No | Initial guess is `MultiVectorProductSpace(S, N=1)`; Lanczos applies H to S-column multivector without spin-block extraction |
@@ -963,7 +1439,7 @@ No spin logic, no explicit ELPA calls, no `MultiVectorOps` calls in `KohnShamEig
 |---|---|---|---|
 | MultiVector type | `MultiVectorProductSpace` (S=1) | `MultiVectorProductSpaceBlocked` (S=2) | `MultiVectorProductSpace` (S=2) |
 | H buffer shape | `numCells × dofs²` | `numCells × (S·dofs)²` (off-diag zero) | `numCells × (S·dofs)²` (full) |
-| `computeCellWiseMatrices` calls per component | 1 (K=1 QVC) | 1 (K=2 QVC) | 1 (K=4 QVC) |
+| `computeFEMatrices` calls per component | 1 (K=1 QVC) | 1 (K=2 QVC) | 1 (K=4 QVC) |
 | Cell gather format (BLAS) | `N × d_k` (spin-aware S=1 degenerate) | `S*N × d_k` (spatial-flat) | `N × S*d_k` (spin-aware, virtual DOF `i*S+s`) |
 | Cell GEMM path | else-branch of `computeAxCellWise` (numCells batched) | if-branch of `computeAxCellWise` (S×numCells batched) | else-branch of `computeAxCellWise` (numCells batched) |
 | FLOPs per cell (S=2) | `N·dofs²` (S=1 degenerate) | `2·N·dofs²` (diag blocks only) | `4·N·dofs²` (full H) |
@@ -998,7 +1474,7 @@ block-copy), not in `linearAlgebra/`.
 
 ```
 src/basis/FEBasisOperations.h / .t.cpp
-  ← computeCellWiseMatrices: unchanged; QVC numComponents=K already encodes spin blocks;
+  ← computeFEMatrices: unchanged; QVC numComponents=K already encodes spin blocks;
     each Hamiltonian component's getLocal() passes K-component QVC and block-copies
     the K dofs×dofs outputs into (S·dofs)² (no new overload needed)
 
@@ -1143,6 +1619,9 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 | 8 | `RayleighRitzEigenSolver` — extend existing `solve(MultiVector&)` with two inline `dynamic_cast` branches; `Blocked` → `MultiVectorOps::project/rotate` blocked overloads (ELPA loop); `ProductSpace` → coupled overloads (single ELPA). |
 | 9 | `LanczosExtremeEigenSolver` — change `d_initialGuess` and constructor/reinit param from `Vector` to `MultiVector`. |
 | 10 | `DensityCalculator` and `ExchangeCorrelationFE` — per-space density accumulation and XC potential assembly. |
+| 11 | `computeFEMatrices` K>1 extension: remove throw; resize output to `K × basisOverlapSize`; add K loop inside cell block loop; add `buildAllComponentFxJxW` device kernel. GGA: `m=dim` in `scaleStridedVarBatched`, `k=Q*dim` in GEMM, use `gradBasis`. |
+| 12 | `copyIntoBlockSpinBlocked` kernel: collinear lda-change copy (`src lda=d → dst lda=S*d`), diagonal block (k,k) at `(k*d+j)*(S*d)+k*d`. `copyIntoBlockDOFOuter` kernel: non-collinear element scatter at stride S, block (k/S, k%S) at `(j*S+s_out)*(S*d)+i*S+s_in`. |
+| 13 | `ExchangeCorrelationFE::getLocal()`: add `d_xcCellWiseTemp` storage member (`K × Σdofs²`); single `computeFEMatrices` call + K `copyIntoBlock` calls; dispatch on `K==S` (collinear) vs `K==S*S` (non-collinear). |
 
 ---
 
@@ -1164,8 +1643,11 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
    method with one if/else on `d_spinMode`.
 
 5. **H block-copy helper in `getLocal()`.** Each Hamiltonian component's `getLocal()`
-   calls `computeCellWiseMatrices` to produce `dofs×dofs` blocks and places them at
-   `(s_in·dofs, s_out·dofs)` offsets inside the `(S·dofs)×(S·dofs)` per-cell buffer
-   via a small strided block-copy kernel. `getLocal()` returns the fully assembled
-   `numCells×(S·dofs)²` buffer. `KohnShamOperatorContextFE::reinit` only accumulates
-   these already-assembled buffers with `axpy`.
+   calls `computeFEMatrices` to produce `dofs×dofs` blocks and places them into the
+   `(S·dofs)×(S·dofs)` per-cell buffer via a block-copy or element-scatter kernel:
+   - Spin-independent (KineticFE etc.) and collinear XC: lda-change strided copy to
+     diagonal block `(k·dofs, k·dofs)` (spin-blocked offsets).
+   - Non-collinear XC: element scatter with stride S to DOF-outer block
+     (top-left at `(s_out·(S·dofs)+s_in)`, no dofs factor — see §4b).
+   `getLocal()` returns the fully assembled `numCells×(S·dofs)²` buffer.
+   `KohnShamOperatorContextFE::reinit` only accumulates these buffers with `axpy`.
