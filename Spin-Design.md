@@ -204,57 +204,76 @@ gather from `M × S × N` into the QVC is a contiguous block copy per cell.
 
 ### 0.5 Density
 
-The `DensityCalculator` loop is the same for all cases — iterates over flat index
-`sn = s*N + n` (0..Nflattened-1), reads `fractionalOccupancy[sn]` and the interpolated
-wavefunction at `(cell, q, s, n)`. SpinMode controls only which output QVC components
-are accumulated into.
+Density is stored in `DensityDescrAttr::Val` as a **vector of `ncomp` QVCs**, each with
+**1 component per quadrature point** (scalar field). This matches the existing codebase
+convention used by `ExchangeCorrelationFE` and `RDM1FE`.
 
-**Collinear** — S scalar densities, one per spin channel:
+| Mode | ncomp | `densVal[0]` | `densVal[1]` | `densVal[2]` | `densVal[3]` |
+|---|---|---|---|---|---|
+| Unpolarized | 1 | ρ_total | — | — | — |
+| Collinear | 2 | ρ_total | Mz | — | — |
+| Non-collinear | 4 | ρ_total | Mx | My | Mz |
+
+**Definitions** (computed from wavefunctions at each quad point q):
+
 ```
-QuadratureValuesContainer with S components per quad point
-Layout: numCells × Q × S      (S fastest)
-Flat:   cell*Q*S + q*S + s
-ρ_s(cell, q) = Σ_n fractionalOccupancy[s*N+n] |ψ_{cell,q,s,n}|²
-f_{0*N+n} ≠ f_{1*N+n} in general (independent spin channels)
+Unpolarized (S=1):
+  ρ_total(q) = Σ_n f_n |ψ_n(q)|²
+
+Collinear (S=2):
+  f[s*N+n] independent for each spin s
+  ρ_total(q) = Σ_s Σ_n f[s*N+n] |ψ_{s,n}(q)|²
+  Mz(q)      = Σ_n f[0*N+n] |ψ_{0,n}(q)|²  −  Σ_n f[1*N+n] |ψ_{1,n}(q)|²
+
+Non-collinear (S=2):
+  f[0*N+n] = f[1*N+n] = f_n  (same occupancy for both spin components of spinor n)
+  ρ_total(q) = Σ_n f_n ( |ψ_{0,n}(q)|² + |ψ_{1,n}(q)|² )
+  Mz(q)      = Σ_n f_n ( |ψ_{0,n}(q)|² − |ψ_{1,n}(q)|² )
+  Mx(q)      = Σ_n f_n   2 Re[ ψ*_{0,n}(q) ψ_{1,n}(q) ]
+  My(q)      = Σ_n f_n (−2 Im[ ψ*_{0,n}(q) ψ_{1,n}(q) ])
 ```
 
-**NonCollinear** — S×S density matrix per quad point:
+**Relationship to spin-density matrix** (used internally by XC functionals):
 ```
-QuadratureValuesContainer with S² components per quad point
-Layout: numCells × Q × S × S      (s_col fastest)
-Flat:   cell*Q*S² + q*S² + s_row*S + s_col
-ρ_{s,s'}(cell, q) = Σ_n fractionalOccupancy[s*N+n] ψ*_{cell,q,s,n} ψ_{cell,q,s',n}
-fractionalOccupancy[0*N+n] == fractionalOccupancy[1*N+n]  (same spinor occupancy)
+ρ_{↑↑} = (ρ_total + Mz) / 2
+ρ_{↓↓} = (ρ_total − Mz) / 2
+ρ_{↑↓} = (Mx − i·My) / 2
+ρ_{↓↑} = (Mx + i·My) / 2
 ```
 
-**Unpolarized** — 1 scalar density (existing, unchanged):
+`ExchangeCorrelationFE::reinitField` already performs this conversion for collinear:
+```cpp
+spinVals[0][i] = 0.5 * (rhoTotal[i] + Mz[i]);   // ρ↑
+spinVals[1][i] = 0.5 * (rhoTotal[i] - Mz[i]);    // ρ↓
 ```
-QuadratureValuesContainer with 1 component per quad point
-ρ(cell, q) = Σ_n fractionalOccupancy[n] |ψ_{cell,q,n}|²     (S=1)
-```
+The non-collinear conversion (Mx, My, Mz → full spin-density matrix) follows the same logic.
 
 ---
 
 ### 0.6 Gradient of density
 
-Same cell/quad structure as density, with an additional spatial dimension (3 Cartesian):
+Same `ncomp`-vector-of-QVCs convention as density. Each gradient QVC has **3 components
+per quadrature point** (Cartesian α = 0, 1, 2).
 
-**Collinear:**
-```
-numCells × Q × S × 3      (3 fastest)
-Flat: cell*Q*S*3 + q*S*3 + s*3 + alpha     (alpha = 0,1,2)
-∇ρ_s(cell, q, alpha) = Σ_n f_n 2 Re[ψ*_{s,n} ∂_alpha ψ_{s,n}]
-```
+| Mode | ncomp | `gradDensVal[0]` | `gradDensVal[1]` | `gradDensVal[2]` | `gradDensVal[3]` |
+|---|---|---|---|---|---|
+| Unpolarized | 1 | ∇ρ_total | — | — | — |
+| Collinear | 2 | ∇ρ_total | ∇Mz | — | — |
+| Non-collinear | 4 | ∇ρ_total | ∇Mx | ∇My | ∇Mz |
 
-**NonCollinear:**
 ```
-numCells × Q × S × S × 3      (3 fastest)
-Flat: cell*Q*S²*3 + q*S²*3 + s_row*S*3 + s_col*3 + alpha
-```
+Unpolarized:
+  ∇ρ_total(q, α) = Σ_n f_n 2 Re[ψ*_n(q) ∂_α ψ_n(q)]
 
-**Unpolarized** — existing layout, unchanged:
-```
-numCells × Q × 3
+Collinear:
+  ∇ρ_total(q, α) = Σ_s Σ_n f[s*N+n] 2 Re[ψ*_{s,n}(q) ∂_α ψ_{s,n}(q)]
+  ∇Mz(q, α)      = Σ_n f[0*N+n] 2 Re[ψ*_{0,n} ∂_α ψ_{0,n}]
+                  − Σ_n f[1*N+n] 2 Re[ψ*_{1,n} ∂_α ψ_{1,n}]
+
+Non-collinear:
+  ∇ρ_total, ∇Mz same structure as collinear with f_n uniform
+  ∇Mx(q, α) = Σ_n f_n 2 Re[∂_α(ψ*_{0,n} ψ_{1,n})]
+  ∇My(q, α) = Σ_n f_n (−2 Im[∂_α(ψ*_{0,n} ψ_{1,n})])
 ```
 
 ---
@@ -576,7 +595,7 @@ stores `d_spinMode` for the if/else dispatch in `computeAxCellWise` (collinear v
 |---|---|---|---|---|
 | `KineticFE`, `ElectrostaticLocalFE` | No spin index — same potential for all s | K=1 → 1 `dofs×dofs` matrix (same for all s) | Copy that **same** matrix into each of the S diagonal blocks of `(S·dofs)²`; off-diagonal zero | 1 result → S copies |
 | `ExchangeCorrelationFE` (Collinear) | K=2 V_xc components (V_xc^↑ ≠ V_xc^↓) | K=2 → 2 **different** `dofs×dofs` matrices | 2 strided block-copies into diagonal blocks (0,0) and (1,1) of `(S·dofs)²`; off-diagonal zero | 2 distinct results |
-| `ExchangeCorrelationFE` (NonCollinear) | K=4 V_xc components (V_xc^↑↑, V_xc^↑↓, V_xc^↓↑, V_xc^↓↓ all different) | K=4 → 4 **different** `dofs×dofs` matrices | 4 DOF-outer element scatters into all four blocks; element (i,j) of block k=(s_in,s_out) placed at `(j·S+s_out, i·S+s_in)` in the (S·dofs)² matrix (stride S; see §4b) | 4 distinct results |
+| `ExchangeCorrelationFE` (NonCollinear) | K=4 V_xc components (V_xc^↑↑, V_xc^↑↓, V_xc^↓↑, V_xc^↓↓ all different) | K=4 → 4 **different** `dofs×dofs` matrices | 4 DOF-outer element scatters into all four blocks; element (i,j) of block k=(s_in,s_out) placed at (row=`i·S+s_in`, col=`j·S+s_out`) in the (S·dofs)² matrix (stride S; see §4b) | 4 distinct results |
 | Any component (Unpolarized, S=1) | S=1, `(S·dofs)²=dofs²` | K=1 → 1 `dofs×dofs` matrix | No block-copy needed — buffer IS the H cell matrix | degenerate |
 
 ### `computeFEMatrices` — unchanged; K encoded in QVC numComponents
@@ -593,12 +612,17 @@ Unpolarized (K=1):
   output:       numCells × 1 × dofs²  → placed at diagonal block (0,0) of dofs² buffer
 
 Collinear (K=2):
-  density QVC:  numCells × Q × 2    [ρ_↑, ρ_↓]
+  density QVC:  numCells × Q × 2    [ρ_↑, ρ_↓]   ← ExchangeCorrelationFE internal form;
+                                                      converted from densVal [ρ_total, Mz] (§0.5)
+                                                      via ρ_↑=(ρ_total+Mz)/2, ρ_↓=(ρ_total−Mz)/2
   V_xc QVC:     numCells × Q × 2    [V_xc^↑, V_xc^↓]
   output:       numCells × 2 × dofs²  → block-copied to diagonal blocks (0,0),(1,1) of (S·dofs)²
 
 NonCollinear (K=4):
-  density QVC:  numCells × Q × 4    [ρ_↑↑, ρ_↑↓, ρ_↓↑, ρ_↓↓]
+  density QVC:  numCells × Q × 4    [ρ_↑↑, ρ_↑↓, ρ_↓↑, ρ_↓↓]   ← ExchangeCorrelationFE internal form;
+                                                                       converted from densVal [ρ_total,Mx,My,Mz] (§0.5)
+                                                                       via ρ_{↑↑}=(ρ_total+Mz)/2, ρ_{↓↓}=(ρ_total−Mz)/2,
+                                                                            ρ_{↑↓}=(Mx−i·My)/2, ρ_{↓↑}=(Mx+i·My)/2
   V_xc QVC:     numCells × Q × 4    [V_xc^{↑↑}, …, V_xc^{↓↓}]
   output:       numCells × 4 × dofs²  → block-copied to all four blocks of (S·dofs)²
 ```
@@ -1116,6 +1140,160 @@ K loop added inside cell block loop (Phase 11).
 
 ---
 
+### 6.3 `DensityCalculator` and `RDM1FE` — spin density extension
+
+`DensityCalculator` directly outputs ρ_total and M (§0.5 convention) via a single
+extended function. No separate ρ↑/ρ↓ stage. One unified kernel handles all spin modes.
+
+#### Symbol conventions for this section
+`ncomp` = number of density components = 1 (unpolarized), 2 (collinear), 4 (non-collinear).
+`N` = numOrbitals (numVectorsPerSpace), `S` = numSpaces.
+`psiBatchQuad` layout: `[S*N spin-orbital columns][numQuadInBlock quad points]`
+(i.e. spin-orbital index is the batch index; existing layout, unchanged).
+`rhoBatch` layout: `[numQuadInBlock quad points][ncomp]`  ← **new: ncomp fastest**.
+
+---
+
+#### `DensityCalculatorKernels.h` — single unified kernel
+
+Replace the current single-output `computeRhoInBatch` with one that outputs `ncomp`
+values per quad point:
+
+```cpp
+template <typename ValueType, typename RealType, utils::MemorySpace memorySpace>
+class DensityCalculatorKernels
+{
+public:
+  static void
+  computeRhoInBatch(
+    size_type                                        batchSize,    // N (orbitals per spin in this batch)
+    size_type                                        numSpaces,    // S
+    std::pair<size_type,size_type>                   cellRange,
+    const RealType*                                  occupationInBatch,  // S·batchSize values: occupationInBatch[s·batchSize + n] (unpolarized: batchSize values, s=0 only)
+    ValueType*                                       psiBatchQuad,       // [S*N][numQuadInBlock]
+    RealType*                                        scratchBatchQuad,   // [S*N][numQuadInBlock], existing modPsiSq scratch
+    std::shared_ptr<const QuadratureRuleContainer>   quadRuleContainer,
+    RealType*                                        rhoBatch,           // [numQuadInBlock][ncomp]
+    SpinMode                                         spinMode,
+    LinAlgOpContext<memorySpace>&                    linAlgOpContext);
+};
+```
+
+**Per quad point q, per orbital n in batch — kernel accumulation:**
+
+```
+Unpolarized (S=1, ncomp=1):
+  ψ = psiBatchQuad[n][q]
+  rhoBatch[q][0] += f[n] · |ψ|²
+
+Collinear (S=2, ncomp=2):
+  ψ₀ = psiBatchQuad[n    ][q]   ← spin-0 of orbital n
+  ψ₁ = psiBatchQuad[N + n][q]   ← spin-1 of orbital n
+  f₀ = occupation[n],   f₁ = occupation[N + n]   (different per spin)
+  rhoBatch[q][0] += f₀·|ψ₀|² + f₁·|ψ₁|²    ← ρ_total
+  rhoBatch[q][1] += f₀·|ψ₀|² − f₁·|ψ₁|²    ← Mz
+
+Non-collinear (S=2, ncomp=4):
+  ψ₀ = psiBatchQuad[n    ][q],   ψ₁ = psiBatchQuad[N + n][q]
+  f  = occupation[n]              (f[n] == f[N+n])
+  rhoBatch[q][0] += f·(|ψ₀|² + |ψ₁|²)              ← ρ_total
+  rhoBatch[q][1] += f·2·Re[conj(ψ₀)·ψ₁]            ← Mx
+  rhoBatch[q][2] += f·(−2)·Im[conj(ψ₀)·ψ₁]         ← My
+  rhoBatch[q][3] += f·(|ψ₀|² − |ψ₁|²)              ← Mz
+```
+
+`scratchBatchQuad` (existing `modPsiSqBatchQuad`) is reused for intermediate `|ψ|²`
+and cross-term intermediates — no additional scratch pointer.
+`occupation` for collinear has size `S*N`; kernel reads `occupation[n]` and `occupation[N+n]`.
+`occupation` for non-collinear has size `S*N` but `f[n] == f[N+n]`; kernel reads `occupation[n]`.
+Unpolarized: occupation size `N`; kernel reads `occupation[n]` (existing behaviour).
+
+DEVICE partial specialisation follows the same interface — one specialisation covers all modes.
+
+---
+
+#### `DensityCalculator.h` — extended `computeRho`
+
+**Signature change** (single function, no overload):
+```cpp
+// Before:
+void computeRho(const std::vector<RealType>& occupation,
+                const MultiVector<...>& waveFunc,
+                QVC& rho);   // 1 component per quad point
+
+// After:
+void computeRho(const std::vector<RealType>& occupation,   // size S*N
+                const MultiVector<...>& waveFunc,           // S*N components
+                QVC&                    rho,                // ncomp components per quad point
+                SpinMode                spinMode);
+```
+
+Output `rho` has `ncomp` components per quad point — flat index `q*ncomp + comp`.
+The caller (RDM1FE) pre-allocates `rho` with `ncomp` components.
+
+**Private scratch members that change:**
+
+```cpp
+// Before:
+QVC* d_rhoMemspace;                        // 1 component per quad
+MemoryStorage<RealType, memorySpace>* d_rhoBatch;   // flat per-batch accumulator
+
+// After:
+QVC* d_rhoMemspace;                        // ncomp components per quad (resized on demand)
+MemoryStorage<RealType, memorySpace>* d_rhoBatch;   // [numQuadInBlock × ncomp] per batch
+```
+
+`d_rhoMemspace` and `d_rhoBatch` are resized to `ncomp × numQuadPoints` on first call
+with a given SpinMode. `d_modPsiSqBatchQuad` (existing scratch) is reused for the
+cross-term intermediates in non-collinear — size `S*N × numQuadInBlock` covers both.
+
+The outer cell-block loop is **unchanged**. The psi-batch loop changes for spin cases:
+
+- **Unpolarized (S=1):** unchanged — loop steps 0..N in increments of `waveFuncBatchSize`; one `stridedBlockCopy` per batch; `psiBatchInterim` has `waveFuncBatchSize` columns.
+- **Collinear / Non-collinear (S=2):** the batch unit is N orbitals *per spin* (= `waveFuncBatchSize / S`). Per iteration, `psiBatchInterim` (S·N columns) is populated by **two** `stridedBlockCopy` calls — one for spin-0 columns `[psiStartId, psiEndId)` into `psiBatchInterim` columns `0..N-1`, and one for spin-1 columns `[N+psiStartId, N+psiEndId)` into `psiBatchInterim` columns `N..2N-1`. The loop then runs from `psiStartId = 0` to `N` (not `S*N`) so each iteration processes the same N orbital indices for both spins simultaneously. `computeRhoInBatch` is called once per psi-batch with `batchSize = N` and `numSpaces = S`.
+
+The `axpy` accumulation into `d_rhoMemspace` operates on `ncomp × numQuadInBlock` elements instead of `numQuadInBlock` — no further structural change.
+
+---
+
+#### `RDM1FE::getDescriptors` — adapt output to `densVal` vector format
+
+`RDM1FE` currently allocates `densVal` as `AttrStorage(ncomp, QVC(quadRuleContainer, 1, 0))` —
+a vector of `ncomp` QVCs each with 1 component per quad point.
+
+After calling `computeRho` (which returns a single `ncomp`-component QVC), copy each
+component into `densVal[k]`:
+
+```cpp
+QVC rhoCombined(quadRuleContainer, ncomp, 0.0);
+d_densCalc->computeRho(occ, *this->d_ksOrbs, rhoCombined, spinMode);
+
+for (size_type k = 0; k < ncomp; ++k)
+  // copy component k of rhoCombined into densVal[k] (1-component QVC)
+  std::copy(rhoCombined.begin() + k,
+            rhoCombined.end(),   /* stride ncomp */
+            densVal[k].begin());
+```
+
+This keeps the existing `densVal` vector-of-QVCs interface that `ExchangeCorrelationFE`
+already consumes — no change downstream.
+
+GGA: same extension — `computeRho` also fills gradient components when requested,
+outputting a `3·ncomp`-component QVC (3 Cartesian × ncomp density observables).
+
+---
+
+#### Summary of file changes
+
+| File | Change |
+|---|---|
+| `DensityCalculatorKernels.h` | `computeRhoInBatch`: add `numSpaces`, `SpinMode` params; `rhoBatch` becomes `[numQuadInBlock][ncomp]` |
+| `DensityCalculator.h` | `computeRho`: `QVC& rho` → `QVC& rho` with ncomp + `SpinMode`; `d_rhoMemspace` and `d_rhoBatch` resized to ncomp |
+| `DensityCalculator.t.cpp` | Single psi-batch loop unchanged; `computeRhoInBatch` called with SpinMode; axpy on ncomp×numQuad |
+| `RDM1FE.t.cpp` | `getDescriptors`: pass `spinMode`; split ncomp-QVC output into `densVal` vector |
+
+---
+
 ## 7. Rayleigh-Ritz for Product Spaces
 
 `ChebyshevFilteredEigenSolver` is **not modified**. It calls `ChebyshevFilter` then
@@ -1522,8 +1700,19 @@ src/ksdft/ExchangeCorrelationFE.h / .t.cpp
   ← NonCollinear: all S² blocks from full spin-matrix XC potential
   ← per-space density inputs to XC functional
 
+src/ksdft/DensityCalculatorKernels.h
+  ← computeRhoInBatch: add numSpaces (S) + SpinMode params; rhoBatch becomes [numQuadInBlock][ncomp];
+    kernel accumulates ρ_total/Mz (collinear) or ρ_total/Mx/My/Mz (non-collinear) directly;
+    DEVICE partial specialisation follows same interface
+
 src/ksdft/DensityCalculator.h / .t.cpp
-  ← per-space density accumulation from Nflattened QVC
+  ← computeRho: add SpinMode param; QVC& rho gains ncomp components per quad;
+    d_rhoMemspace and d_rhoBatch resized to ncomp×numQuad;
+    psi-batch loop: two stridedBlockCopy calls for spin cases (§6.3)
+
+src/ksdft/RDM1FE.h / .t.cpp
+  ← getDescriptors: allocate rhoCombined QVC with ncomp components; call computeRho once;
+    stride-ncomp copy of component k into densVal[k] to preserve vector-of-1-QVC interface
 ```
 
 ### Explicitly unchanged
@@ -1618,7 +1807,7 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 | 7 | `KohnShamOperatorContextFE` — `SpinMode` enum; store `d_spinMode`, `d_S`, `d_N` at construction; unified `numCells×(S·dofs)²` H buffer; `reinit`: zero H buffer + axpy over each component's `getLocal()` (block-copy into `(S·dofs)²` lives inside each component's `getLocal()`); private `computeAxCellWise` with one if/else on `d_spinMode` (collinear: spatial-flat gather + `S×numCells` GEMM; else: spin-aware gather + `numCells` GEMM, S=1 degenerates to existing); private `computeAxCellWiseOptimized` with own if/else on `d_spinMode`. |
 | 8 | `RayleighRitzEigenSolver` — extend existing `solve(MultiVector&)` with two inline `dynamic_cast` branches; `Blocked` → `MultiVectorOps::project/rotate` blocked overloads (ELPA loop); `ProductSpace` → coupled overloads (single ELPA). |
 | 9 | `LanczosExtremeEigenSolver` — change `d_initialGuess` and constructor/reinit param from `Vector` to `MultiVector`. |
-| 10 | `DensityCalculator` and `ExchangeCorrelationFE` — per-space density accumulation and XC potential assembly. |
+| 10 | **`DensityCalculatorKernels.h`**: add `numSpaces` (S) and `SpinMode` params to `computeRhoInBatch`; `rhoBatch` layout becomes `[numQuadInBlock][ncomp]`; kernel accumulates ρ_total/Mz (collinear) or ρ_total/Mx/My/Mz (non-collinear) directly — no ρ↑/ρ↓ stage. DEVICE partial specialisation follows same interface. **`DensityCalculator.h/.t.cpp`**: `computeRho` gains `SpinMode` param and `QVC& rho` gains `ncomp` components; `d_rhoMemspace` and `d_rhoBatch` resized to `ncomp × numQuad`; `axpy` accumulation operates on `ncomp × numQuadInBlock` elements; cell-block/psi-batch loop structure unchanged. **`RDM1FE.t.cpp`**: `getDescriptors` allocates `QVC rhoCombined(quadRuleContainer, ncomp, 0)`, calls `computeRho` once, then copies component k into `densVal[k]` (stride-ncomp copy) to preserve the existing vector-of-1-component-QVCs interface consumed by `ExchangeCorrelationFE`. |
 | 11 | `computeFEMatrices` K>1 extension: remove throw; resize output to `K × basisOverlapSize`; add K loop inside cell block loop; add `buildAllComponentFxJxW` device kernel. GGA: `m=dim` in `scaleStridedVarBatched`, `k=Q*dim` in GEMM, use `gradBasis`. |
 | 12 | `copyIntoBlockSpinBlocked` kernel: collinear lda-change copy (`src lda=d → dst lda=S*d`), diagonal block (k,k) at `(k*d+j)*(S*d)+k*d`. `copyIntoBlockDOFOuter` kernel: non-collinear element scatter at stride S, block (k/S, k%S) at `(j*S+s_out)*(S*d)+i*S+s_in`. |
 | 13 | `ExchangeCorrelationFE::getLocal()`: add `d_xcCellWiseTemp` storage member (`K × Σdofs²`); single `computeFEMatrices` call + K `copyIntoBlock` calls; dispatch on `K==S` (collinear) vs `K==S*S` (non-collinear). |
