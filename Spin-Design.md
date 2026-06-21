@@ -637,6 +637,74 @@ Spin-block assembly lives entirely in `getLocal()`.
 
 ## 4a. ExchangeCorrelationFE — `computeFEMatrices` Extension and `getLocal()`
 
+### Non-collinear `reinitField` and `evalEnergy` — libxc input preparation (K=4)
+
+`reinitField` and `evalEnergy` share identical spin-density construction code; both must be
+updated in parallel.  For non-collinear the input to libxc is the full 2×2 complex spin-density
+matrix expressed as four real-valued fields per quad point.
+
+**Step 1 — read `densVal` (from `RDM1FE::getDescriptors`):**
+```
+densVal[0] = ρ_total   (1-component QVC)
+densVal[1] = Mx        (1-component QVC)
+densVal[2] = My        (1-component QVC)
+densVal[3] = Mz        (1-component QVC)
+```
+
+**Step 2 — build spin-density matrix components per quad point `i`:**
+```cpp
+// ρ_{↑↑} and ρ_{↓↓} are real
+spinVals[0][i] = 0.5 * (rhoTotal[i] + Mz[i]);          // ρ_{↑↑}
+spinVals[1][i] = 0.5 * (rhoTotal[i] - Mz[i]);          // ρ_{↓↓}
+
+// ρ_{↑↓} = (Mx - i·My)/2  and  ρ_{↓↑} = (Mx + i·My)/2
+// For real-valued wavefunctions: My = 0, so ρ_{↑↓} = ρ_{↓↑} = Mx/2 (real).
+// For complex (SOC) wavefunctions: store real and imaginary parts separately.
+// libxc non-collinear convention (e.g. XC_POLARIZED + XC_FAMILY_LDA):
+//   input rho[4] = { ρ_{↑↑}, Re(ρ_{↑↓}), Im(ρ_{↑↓}), ρ_{↓↓} }
+spinVals[2][i] = 0.5 * Mx[i];                           // Re(ρ_{↑↓}) = Mx/2
+spinVals[3][i] = -0.5 * My[i];                          // Im(ρ_{↑↓}) = -My/2
+```
+
+k→(s_in, s_out) mapping matches the `getLocal()` block-copy convention:
+```
+k=0: s_in=0, s_out=0  → V_xc^{↑↑} → diagonal block (0,0)
+k=1: s_in=0, s_out=1  → V_xc^{↑↓} → off-diagonal block (0,1)
+k=2: s_in=1, s_out=0  → V_xc^{↓↑} → off-diagonal block (1,0)
+k=3: s_in=1, s_out=1  → V_xc^{↓↓} → diagonal block (1,1)
+```
+(verify against the libxc non-collinear output ordering before wiring — libxc may use a
+different component ordering depending on the functional family.)
+
+**Step 3 — GGA gradient fields (non-collinear, K=4, `d_derExcWithSigmaTimesGradRhoQuadMemspace` has K*dim=12 components):**
+
+`densAttr.at(DensityDescrAttr::Grad)` is a vector of 4 QVCs (from §0.6):
+```
+densAttr[Grad][0] = 3-component QVC for ∇ρ_total  (α=0,1,2)
+densAttr[Grad][1] = 3-component QVC for ∇Mx
+densAttr[Grad][2] = 3-component QVC for ∇My
+densAttr[Grad][3] = 3-component QVC for ∇Mz
+```
+
+These are assembled into `gradSpinVals[k][i*dim+α]` (k=0..3, globalQuadIdx i, Cartesian α):
+```
+gradSpinVals[0][i*dim+α] = 0.5*(∇ρ_total[α] + ∇Mz[α])   // ∇ρ_{↑↑}    → k=0→(0,0)
+gradSpinVals[1][i*dim+α] = 0.5* ∇Mx[α]                   // Re(∇ρ_{↑↓}) → k=1→(0,1)
+gradSpinVals[2][i*dim+α] = -0.5*∇My[α]                   // Im(∇ρ_{↑↓}) → k=2→(1,0)
+gradSpinVals[3][i*dim+α] = 0.5*(∇ρ_total[α] - ∇Mz[α])   // ∇ρ_{↓↓}    → k=3→(1,1)
+```
+
+`d_derExcWithSigmaTimesGradRhoQuadMemspace` is then filled with K*dim=12 flat components
+per quad in layout `[quad][K][dim]`, flat index `q*K*dim + k*dim + α`.
+This matches what `computeFEMatrices` expects (K loop, each component k contracts over dim
+Cartesian directions via the DOT/GRAD overload).
+
+**`evalEnergy` note:** `evalEnergy` duplicates the spin-density construction of `reinitField`
+and must receive the same K=4 non-collinear treatment.  Consider extracting a shared private
+helper `buildSpinDensityInputs(rdm1, densAttrSSD)` called by both functions.
+
+---
+
 ### Why existing `computeFEMatrices` fails for K > 1
 
 Two hard blockers in the current implementation:
@@ -778,7 +846,20 @@ Copy cost is negligible relative to the GEMM (ratio ≈ Q = 1728× cheaper).
 
 Off-diagonal blocks for collinear are covered by zero-init of `cellWiseStorage` on entry.
 
-### `getLocal()` — one `computeFEMatrices` call, K `copyIntoBlock` calls
+### `getLocal()` — LDA + GGA sigma `computeFEMatrices` calls, then K `copyIntoBlock` calls
+
+There are always **two** `computeFEMatrices` calls inside `getLocal()`: one for the LDA V_xc
+term and one for the GGA sigma-gradient term (skipped when `ExcFamilyType == LDA`).  Both write
+into the same intermediate buffer `d_xcCellWiseTemp` (`K × Σdofs²`), with the sigma call using
+`beta = 1` so it accumulates into what the LDA call wrote.  The K block-copies then run once on
+the combined result.
+
+**`d_xcCellWiseTemp` allocation:** allocated (or resized) in `reinitBasis`, immediately after
+`d_xcPotentialQuadMemspace` is created.  Size = `K × basisOverlapSize` where
+`basisOverlapSize = Σ_{cells} dofs_c²`.  Resized again whenever `reinitBasis` is called with a
+different basis/spin mode.  The existing `d_sigmaGradRhoCellStorage` scratch member is **replaced**
+by `d_xcCellWiseTemp` — there is no separate sigma scratch buffer; the GGA sigma GEMM
+accumulates directly into `d_xcCellWiseTemp` via `beta = 1`.
 
 ```cpp
 void getLocal(Storage &cellWiseStorage) const
@@ -786,27 +867,54 @@ void getLocal(Storage &cellWiseStorage) const
   const size_type K = d_xcPotentialQuadMemspace->getNumberComponents();
   const size_type S = d_S;
 
-  cellWiseStorage.resize(hSize, ValueType(0));   // zero-init covers collinear off-diag blocks
+  // d_xcCellWiseTemp: K × Σdofs²  (allocated in reinitBasis)
+  // zero-fill before accumulation
+  std::fill(d_xcCellWiseTemp.begin(), d_xcCellWiseTemp.end(), ValueType(0));
 
-  // single call: basis fetched once per cell block, K GEMMs inside
-  // output layout: [K][cell][d²]
+  // --- LDA term: ∫ V_xc · N_i · N_j dV ---
+  // basis fetched once per cell block; K GEMMs inside (one per spin component)
+  // output layout: [K][cell][d²]   (beta=0 implicit — fresh write)
   d_feBasisOp->computeFEMatrices(
     LinearLocalOp::IDENTITY, VectorMathOp::MULT,
     VectorMathOp::MULT,      LinearLocalOp::IDENTITY,
-    *d_xcPotentialQuadMemspace,   // K-component QVC
-    d_xcCellWiseTemp,             // Storage member, K × Σdofs²
+    *d_xcPotentialQuadMemspace,   // K-component QVC: [V_xc^↑, V_xc^↓] or [V_xc] or [V_xc^{↑↑},..]
+    d_xcCellWiseTemp,             // K × Σdofs²
     *d_linAlgOpContext);
 
-  // K block-copies: [K][cell][d²] → [cell][(S·d)²]
+  // --- GGA sigma term: ∫ f_{k,α} · N_i · ∂N_j/∂x_α dV  (skipped for LDA) ---
+  // d_derExcWithSigmaTimesGradRhoQuadMemspace: K*dim components, layout [quad][K][dim]
+  //   flat index: q*K*dim + k*dim + α
+  // Same K loop inside computeFEMatrices; for each k:
+  //   scaleStridedVarBatched m=dim (not 1), gemmStridedVarBatched k=Q*dim, GEMM B = gradBasis
+  // beta=1.0: accumulates on top of the LDA result already in d_xcCellWiseTemp
+  if (d_derExcWithSigmaTimesGradRhoQuadMemspace != nullptr)
+    {
+      d_feBasisOp->computeFEMatrices(
+        *d_derExcWithSigmaTimesGradRhoQuadMemspace,   // K*dim components
+        VectorMathOp::DOT,
+        LinearLocalOp::GRAD,
+        d_xcCellWiseTemp,            // K × Σdofs²: accumulate here
+        *d_linAlgOpContext,
+        ValueType(1.0));             // beta=1 — adds to LDA result; requires the
+                                     // optional beta param added to computeFEMatrices
+    }
+
+  // --- zero-init cellWiseStorage covers collinear off-diagonal blocks ---
+  cellWiseStorage.resize(hSize, ValueType(0));
+
+  // --- K block-copies: [K][cell][d²] → [cell][(S·d)²] ---
   for (size_type k = 0; k < K; ++k)
     {
       if (K == S) {
-        // collinear: component k → diagonal block (k,k); spin-blocked H; lda-change copy
+        // collinear (K=S=2) or unpolarized (K=S=1):
+        //   component k → diagonal block (k,k); spin-blocked H; lda-change copy
+        //   S=1: block (0,0) spans the full d×d buffer — copy is a plain memcpy
         copyIntoBlockSpinBlocked(d_xcCellWiseTemp, k,
                                  cellWiseStorage, /*s=*/k, S,
                                  d_numCellDofs, *d_linAlgOpContext);
       } else {
-        // non-collinear: component k → block (s_in=k/S, s_out=k%S); DOF-outer H; element scatter
+        // non-collinear (K=S²=4):
+        //   component k → block (s_in=k/S, s_out=k%S); DOF-outer H; element scatter stride S
         const size_type s_in  = k / S;
         const size_type s_out = k % S;
         copyIntoBlockDOFOuter(d_xcCellWiseTemp, k,
@@ -818,9 +926,14 @@ void getLocal(Storage &cellWiseStorage) const
 ```
 
 Unpolarized (K=S=1): the `K==S` branch fires with `s=0`. `copyIntoBlockSpinBlocked` places the
-single `d×d` block at diagonal (0,0) — no actual copy since H cell IS the `d×d` buffer (S=1).
+single `d×d` block at diagonal (0,0) with `lda_dst = 1·d = d` — identical to a plain memcpy.
 
 Spin logic lives only in `getLocal()`. `computeFEMatrices` is spin-agnostic throughout.
+
+**`beta=1` support in `computeFEMatrices`:** the GGA sigma accumulation requires the function to
+accept an explicit `beta` parameter (default `0`).  No new overload — the existing signature gains
+an optional `beta = ValueType(0)` trailing argument.  The K loop sets `beta=1` only on calls
+where `d_xcCellWiseTemp` is not freshly zeroed.  For the LDA call `beta=0` (always).
 
 ---
 
@@ -1343,10 +1456,11 @@ EigenSolverError solve(const OpContext& A, std::vector<RealType>& eigenValues,
         return success;
     }
 
-    // Blocked check above covers collinear; all remaining callers are ProductSpace
-    // (unpolarized S=1 degenerates correctly — single ELPA, N×N projected matrix)
-    auto* Xp = dynamic_cast<MultiVectorProductSpace<VT,MS>*>(&X);
-    // (assert Xp != nullptr — no plain MultiVector callers exist in the new design)
+    // Blocked check above covers collinear; all remaining callers are ProductSpace.
+    // static_cast is safe here: the design contract (enforced at KohnShamEigenSolver)
+    // guarantees no plain MultiVector is passed — only typed product-space objects.
+    // Use dynamic_cast + assert in debug builds if a safety net is desired.
+    auto* Xp = static_cast<MultiVectorProductSpace<VT,MS>*>(&X);
     ScaLAPACKMatrix<VT> P(...);
     MultiVectorOps::project(A, *Xp, P, *d_elpaScala,
                             *d_XinBatch, *d_XoutBatch, d_scratchSBlock,
@@ -1694,11 +1808,21 @@ src/ksdft/ElectrostaticLocalFE.h / .t.cpp
 src/ksdft/ElectrostaticExcFE.h / .t.cpp
   ← same pattern as KineticFE (spin-independent; single compute, diagonal copy)
 
+src/basis/FEBasisOperations.h / .t.cpp
+  ← computeFEMatrices: gains optional beta parameter (default 0); used by GGA sigma
+    accumulation call in ExchangeCorrelationFE::getLocal() with beta=1
+
 src/ksdft/ExchangeCorrelationFE.h / .t.cpp
-  ← constructed with SpinMode; getLocal() returns numCells×(S·dofs)²
-  ← Collinear: S diagonal blocks from per-spin XC potentials
-  ← NonCollinear: all S² blocks from full spin-matrix XC potential
-  ← per-space density inputs to XC functional
+  ← constructed with SpinMode; stores d_spinMode, d_S
+  ← getLocal() returns numCells×(S·dofs)²:
+      d_xcCellWiseTemp (K × Σdofs²) allocated in reinitBasis; replaces d_sigmaGradRhoCellStorage
+      LDA computeFEMatrices (beta=0) + GGA sigma computeFEMatrices (beta=1) both into d_xcCellWiseTemp
+      K copyIntoBlockSpinBlocked (collinear/unpolarized) or copyIntoBlockDOFOuter (non-collinear) calls
+  ← Collinear: K=2 → S=2 diagonal blocks from per-spin XC potentials
+  ← NonCollinear: K=4 → all S²=4 DOF-outer blocks from full spin-matrix XC potential
+  ← reinitField + evalEnergy: K=4 non-collinear wiring (Mx/My/Mz → ρ_{↑↑}/ρ_{↑↓}/ρ_{↓↑}/ρ_{↓↓};
+    see §4a non-collinear subsection); shared buildSpinDensityInputs() helper;
+    !isNonCollinear() throw removed
 
 src/ksdft/DensityCalculatorKernels.h
   ← computeRhoInBatch: add numSpaces (S) + SpinMode params; rhoBatch becomes [numQuadInBlock][ncomp];
@@ -1713,6 +1837,13 @@ src/ksdft/DensityCalculator.h / .t.cpp
 src/ksdft/RDM1FE.h / .t.cpp
   ← getDescriptors: allocate rhoCombined QVC with ncomp components; call computeRho once;
     stride-ncomp copy of component k into densVal[k] to preserve vector-of-1-QVC interface
+
+src/ksdft/ExchangeCorrelationFEKernels.h (new, Phase 12)
+  ← copyIntoBlockSpinBlocked: collinear / unpolarized lda-change copy (src lda=d → dst lda=S*d);
+    diagonal block (k,k) placed at offset (k*d+j)*(S*d)+k*d; fully GPU-coalesced
+  ← copyIntoBlockDOFOuter: non-collinear element scatter at stride S;
+    block (k/S, k%S) placed at offset (j*S+s_out)*(S*d)+(i*S+s_in); 50% GPU-coalesced for S=2
+  (HOST + DEVICE specialisations; follows same pattern as DensityCalculatorKernels / ElectrostaticKernels)
 ```
 
 ### Explicitly unchanged
@@ -1721,11 +1852,31 @@ src/ksdft/RDM1FE.h / .t.cpp
 src/linearAlgebra/MultiVector.*            (base class, not modified)
 src/linearAlgebra/ChebyshevFilteredEigenSolver.*   (unchanged; caller controls batchSize)
 src/linearAlgebra/ChebyshevFilter.*
-src/basis/FEBasisOperations::interpolate
+src/basis/FEBasisOperations::interpolate   (zero changes; internal raw-pointer helper for
+                                            copyFieldToCellWiseData retained — see note below)
 src/basis/EFEConstraintsLocalDealii.*      (see §11.1 below)
 src/basis/CFEConstraintsLocalDealii.*
 src/basis/ConstraintsInternal.*
 ```
+
+#### §11.0 — Raw-pointer helper retention in `FECellWiseDataOperations` vs `FEBasisOperations`
+
+The Phase 6 change **removes the public raw-pointer overloads** of `copyFieldToCellWiseData` /
+`addCellWiseDataToFieldData` from `FECellWiseDataOperations` — these are the overloads called by
+`ksdft` code paths (now replaced by typed product-space overloads).
+
+**Exception:** `FEBasisOperations::interpolate` calls `copyFieldToCellWiseData` internally with
+`(X.data(), numComponents, cellLocalIds, ...)` — a raw-pointer/count call.  This internal
+helper is retained as a **private** utility inside `FECellWiseDataOperations` (not visible to
+`ksdft` callers).  `interpolate` itself is unchanged and spin-agnostic — it never inspects spin
+structure; it just treats all `S*N` components as independent scalars.
+
+Summary:
+- `FECellWiseDataOperations` public API: raw-pointer overloads **removed**; two typed overloads **added**.
+- `FECellWiseDataOperations` internal: raw-pointer helper **retained** for `interpolate`'s use only.
+- `FEBasisOperations::interpolate`: **zero changes**.
+
+---
 
 #### §11.1 — FE Constraints and `distributeParentToChild` / `distributeChildToParent`
 
@@ -1810,7 +1961,7 @@ src/linearAlgebra/OrthonormalizationFunctions.h / .t.cpp
 | 10 | **`DensityCalculatorKernels.h`**: add `numSpaces` (S) and `SpinMode` params to `computeRhoInBatch`; `rhoBatch` layout becomes `[numQuadInBlock][ncomp]`; kernel accumulates ρ_total/Mz (collinear) or ρ_total/Mx/My/Mz (non-collinear) directly — no ρ↑/ρ↓ stage. DEVICE partial specialisation follows same interface. **`DensityCalculator.h/.t.cpp`**: `computeRho` gains `SpinMode` param and `QVC& rho` gains `ncomp` components; `d_rhoMemspace` and `d_rhoBatch` resized to `ncomp × numQuad`; `axpy` accumulation operates on `ncomp × numQuadInBlock` elements; cell-block/psi-batch loop structure unchanged. **`RDM1FE.t.cpp`**: `getDescriptors` allocates `QVC rhoCombined(quadRuleContainer, ncomp, 0)`, calls `computeRho` once, then copies component k into `densVal[k]` (stride-ncomp copy) to preserve the existing vector-of-1-component-QVCs interface consumed by `ExchangeCorrelationFE`. |
 | 11 | `computeFEMatrices` K>1 extension: remove throw; resize output to `K × basisOverlapSize`; add K loop inside cell block loop; add `buildAllComponentFxJxW` device kernel. GGA: `m=dim` in `scaleStridedVarBatched`, `k=Q*dim` in GEMM, use `gradBasis`. |
 | 12 | `copyIntoBlockSpinBlocked` kernel: collinear lda-change copy (`src lda=d → dst lda=S*d`), diagonal block (k,k) at `(k*d+j)*(S*d)+k*d`. `copyIntoBlockDOFOuter` kernel: non-collinear element scatter at stride S, block (k/S, k%S) at `(j*S+s_out)*(S*d)+i*S+s_in`. |
-| 13 | `ExchangeCorrelationFE::getLocal()`: add `d_xcCellWiseTemp` storage member (`K × Σdofs²`); single `computeFEMatrices` call + K `copyIntoBlock` calls; dispatch on `K==S` (collinear) vs `K==S*S` (non-collinear). |
+| 13 | `ExchangeCorrelationFE` full spin wiring: (a) add `d_spinMode`/`d_S` stored at construction; (b) add `d_xcCellWiseTemp` member (`K × Σdofs²`) allocated in `reinitBasis`; remove `d_sigmaGradRhoCellStorage` (replaced by `d_xcCellWiseTemp`); (c) `getLocal()`: LDA `computeFEMatrices` call (beta=0) then GGA sigma call (beta=1) both into `d_xcCellWiseTemp`, then K `copyIntoBlock` calls (dispatch `K==S` → `SpinBlocked`; `K==S*S` → `DOFOuter`); (d) `reinitField` + `evalEnergy`: remove `!isNonCollinear()` throw; wire K=4 non-collinear libxc input (§4a non-collinear subsection); extract shared `buildSpinDensityInputs` helper; (e) `computeFEMatrices` gains optional `beta` parameter (default 0). |
 
 ---
 
