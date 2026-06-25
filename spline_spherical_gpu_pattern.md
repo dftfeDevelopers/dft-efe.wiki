@@ -2,16 +2,12 @@
 
 ## Step 1: Storage and StorageView
 
-The **Storage** is `MemoryStorage<double, memSpace>`. The five knot arrays inside `Spline` are each an instance of it.
+The **Storage** is `MemoryStorage<double, memSpace>`. The device arrays inside `Spline` are each an instance of it.
 
 ```cpp
 // Storage = MemoryStorage (already exists in utils/MemoryStorage.h)
 // For Spline, these are:
-MemoryStorage<double, utils::MemorySpace::DEVICE> d_x_device;  // knotX
-MemoryStorage<double, utils::MemorySpace::DEVICE> d_y_device;  // knotY
-MemoryStorage<double, utils::MemorySpace::DEVICE> d_b_device;  // coefB
-MemoryStorage<double, utils::MemorySpace::DEVICE> d_c_device;  // coefC
-MemoryStorage<double, utils::MemorySpace::DEVICE> d_d_device;  // coefD
+MemoryStorage<double, utils::MemorySpace::DEVICE> d_x_device; ... etc. 
 ```
 
 There is **no explicit separate StorageView struct** — the raw pointers are passed directly into `Spline::Func` 
