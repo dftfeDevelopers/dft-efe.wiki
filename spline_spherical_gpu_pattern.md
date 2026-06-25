@@ -2,8 +2,6 @@
 
 ## Step 1: View for Spline (MyClassView / MyClass)
 
-## Storage 
-
 The **Storage** is `MemoryStorage<double, memSpace>`.
 
 ```cpp
@@ -104,7 +102,7 @@ private:
 
 ---
 
-## Step 3: Policy (kernel functor using the View)
+## Step 2: Policy (kernel functor using the View)
 
 The `DFTEFE_CREATE_KERNEL` macros define the **policy**: a kernel functor that takes `Spline::Func<DEVICE>` by value (cheap copy, safe for GPU), then calls `spline.eval()` inside the kernel body.
 
