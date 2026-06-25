@@ -1,20 +1,15 @@
 # Spline & SphericalDataNumerical — GPU Port Pattern
 
-## Step 1: Storage and StorageView
+## Step 1: View for Spline (MyClassView / MyClass)
 
-The **Storage** is `MemoryStorage<double, memSpace>`. The device arrays inside `Spline` are each an instance of it.
+## Storage 
+
+The **Storage** is `MemoryStorage<double, memSpace>`.
 
 ```cpp
-// Storage = MemoryStorage (already exists in utils/MemoryStorage.h)
-// For Spline, these are:
 MemoryStorage<double, utils::MemorySpace::DEVICE> d_x_device; ... etc. 
 ```
-
-There is **no explicit separate StorageView struct** — the raw pointers are passed directly into `Spline::Func` 
-
----
-
-## Step 2: View for Spline (MyClassView / MyClass)
+ the raw pointers of storage are passed directly into `Spline::Func` 
 
 `Spline::Func<memSpace>` is the **non-owning view** of `Spline`. It holds raw pointers into device (or host) memory and is safe to copy into kernels.
 
